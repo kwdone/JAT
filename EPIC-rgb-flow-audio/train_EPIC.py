@@ -14,6 +14,7 @@ from VGGSound.test import get_arguments
 from dataloader_DG_EPIC import EPICDOMAIN
 import torch.nn.functional as F
 import copy
+import math
 
 # Logging layout -- same as HAC-rgb-flow-audio/train_HAC.py:
 #
@@ -47,6 +48,75 @@ import copy
 # projectors, modal_disc) is removed from the forward pass, the loss and the
 # optimizer, so the *_stats.csv omits L_modal_adv and modacc_* rather than
 # logging zeros.
+#
+# --use_simmmdg adds the SimMMDG feature-splitting regularisers on top of
+# whichever adversarial terms are enabled (they are independent losses, nothing
+# is replaced). The cross-modal translation module (Eq. 4) is NOT part of this
+# default: it is opt-in with --sim_use_trans, because it trains M(M-1) extra
+# 2x2048 MLPs and does not bear on the question this flag was added for, namely
+# whether splitting the features into specific/shared halves helps.
+#
+#   feature split   each modality embedding E^m is split in place, exactly as in
+#                   the paper: E^m_c (modality-shared) = first half of the
+#                   vector, E^m_s (modality-specific) = second half. No new
+#                   parameters, nothing is learned to split.
+#   fused input     [E^m_s ; E^m_c] per modality, concatenated in the fusion
+#                   order, feeding mm_cls and the fusion domain discriminator.
+#                   Same total width as before, so the head shapes are unchanged.
+#   L_con           Eq. 2, multi-modal supervised contrastive on Proj(E^m_c) over
+#                   the M*B batch (positives = same label, any modality). Proj is
+#                   only built when sim_con > 0.
+#   L_dis           Eq. 3, the paper maximises ||E_s - E_c||^2, so the term added
+#                   to the loss is its negative. Added only when sim_dis > 0; the
+#                   split geometry (mean squared distance) is logged either way.
+#   L_trans         Eq. 4, cross-modal translation MLP_{i->j}(E^i) ~ E^j, one MLP
+#                   per ordered pair, averaged over the M(M-1) pairs. Opt-in.
+#
+#   L = L_fusion + cls_loss*weighted_unimodal + adversary terms
+#       + sim_con*L_con + sim_dis*L_dis [+ sim_trans*L_trans]
+#
+# Paper defaults are used for the hyper-parameters (tau 0.1, lambda_con 3.0,
+# lambda_dis 0.7, lambda_trans 0.1, D_P 128, 2x2048 hidden layers).
+#
+# ABLATIONS. Because the split is static, [E_s ; E_c] is a *permutation* of the
+# embedding, so with sim_con = sim_dis = 0 the classifier sees the same features
+# in a different column order: the same hypothesis class, but not bit-identical
+# to the baseline, because mm_cls's first layer maps its random columns onto
+# permuted inputs. That cell therefore measures re-initialisation rather than
+# nothing. The informative cells are:
+#   --use_simmmdg --sim_dis 0        L_con only
+#   --use_simmmdg --sim_con 0        L_dis only
+#   --use_simmmdg                    both (the paper, minus translation)
+#   (no --use_simmmdg)               baseline
+#
+# --dann_ramp replaces the constant GRL coefficient of the fusion domain
+# discriminator with the DANN schedule lambda(p) = 2/(1+exp(-10p)) - 1, scaled by
+# --adv_weight, where p is the fraction of training completed. The per-modality
+# domain heads keep their constant --alpha_domain.
+#
+# --adv_target {fused,shared,specific,both} chooses WHAT the fusion-level domain
+# adversary reads, i.e. where the domain-invariance pressure is applied:
+#   fused     the whole [E_s ; E_c] fusion (default: the released behaviour)
+#   shared    only the concatenated E_c halves
+#   specific  only the concatenated E_s halves
+#   both      two separate discriminators, one per half; their losses are AVERAGED
+#             (summing would give 'both' twice the adversarial pressure of the
+#             single-half settings and confound placement with strength)
+# With more than one discriminator the per-head terms are logged as
+# L_dom_adv_{specific,shared} / domacc_adv_{specific,shared}, while
+# L_dom_global / domacc_global always hold the mean over heads, so the stat names
+# mean the same thing in every cell.
+#
+# Placement comparison recipe (the confounds this flag exists to control):
+#   --no_modal_adv --domain_adv_loss_local 0 --weight_mode uniform --dann_ramp
+#   * the local heads suppress domain signal on both halves in every cell
+#   * the modality adversary pushes the whole embedding (including E_s) toward
+#     modality invariance, which directly fights L_dis
+#   * with the local loss at 0 those heads never train, so weight_mode entropy
+#     would derive softmax(H/T) from an untrained head (and its gradient path)
+#   * one source domain means num_domains == 1 and no adversary at all
+# Nothing in the flags enforces --domain_adv_loss_local 0 / --no_modal_adv; the
+# args line in the log records what was actually used.
 
 class StatAcc:
     """Running mean/std of the per-step training statistics."""
@@ -61,7 +131,8 @@ class StatAcc:
 
 
 def train_one_step(clip, flow, spectrogram, labels, domain_labels, args,
-                   model_video, model_flow, model_audio, mm_cls, criterion, optim):
+                   model_video, model_flow, model_audio, mm_cls, criterion, optim,
+                   sim_proj=None, sim_translators=None, progress=None):
     labels = labels.cuda()
     domain_labels = domain_labels.cuda()
     if args.use_video:
@@ -120,10 +191,24 @@ def train_one_step(clip, flow, spectrogram, labels, domain_labels, args,
     if modality_order == ['a', 'f']:
         # Keep the fusion layout used by validation/test for this pair.
         fusion_order = ['f', 'a']
-    dropped_embeddings = fixed_modality_dropout(
-        [embeddings[m] for m in fusion_order], args.modality_dropout)
-    mm_pred = mm_cls(torch.cat(dropped_embeddings, dim=1))
+    if args.use_simmmdg:
+        # Split each modality in place, fuse [E_s ; E_c] per modality, and apply
+        # modality dropout to the fused blocks (the SimMMDG losses below always
+        # use the clean features, never the dropped ones).
+        specifics, shareds = {}, {}
+        for m in fusion_order:
+            specifics[m], shareds[m] = split_specific_shared(embeddings[m])
+        fusion_blocks = [torch.cat([specifics[m], shareds[m]], dim=1) for m in fusion_order]
+        dropped_fusion = fixed_modality_dropout(fusion_blocks, args.modality_dropout)
+        fused_clean = torch.cat(fusion_blocks, dim=1)
+        mm_pred = mm_cls(torch.cat(dropped_fusion, dim=1))
+    else:
+        dropped_embeddings = fixed_modality_dropout(
+            [embeddings[m] for m in fusion_order], args.modality_dropout)
+        fused_clean = torch.cat([embeddings[m] for m in fusion_order], dim=1)
+        mm_pred = mm_cls(torch.cat(dropped_embeddings, dim=1))
     fusion_loss = criterion(mm_pred, labels)
+    lam = domain_lambda(args, progress)
 
     modal_adv_loss = labels.new_tensor(0.0, dtype=torch.float)
     local_domain_loss = labels.new_tensor(0.0, dtype=torch.float)
@@ -153,11 +238,20 @@ def train_one_step(clip, flow, spectrogram, labels, domain_labels, args,
 
     if args.num_domains > 1:
         local_domain_loss = local_domain_loss / num_modalities
-        global_embedding = torch.cat([embeddings[m] for m in fusion_order], dim=1)
-        global_domain_logits = domain_disc_global(
-            grad_reverse(global_embedding, args.alpha_domain))
-        global_domain_loss = criterion(global_domain_logits, domain_labels)
-        global_acc = (global_domain_logits.argmax(1) == domain_labels).float().mean().detach()
+        # Where the fusion-level adversary looks: the [E_s ; E_c] fusion (released
+        # behaviour), or only one of the halves, or both halves with separate heads.
+        adv_x = adv_inputs(args, fusion_order,
+                           specifics if args.use_simmmdg else None,
+                           shareds if args.use_simmmdg else None,
+                           fused_clean)
+        adv_losses, adv_accs = [], []
+        for disc, x in zip(domain_disc_global, adv_x):
+            logits = disc(grad_reverse(x, lam))
+            adv_losses.append(criterion(logits, domain_labels))
+            adv_accs.append((logits.argmax(1) == domain_labels).float().mean().detach())
+        # Mean, not sum: 'both' runs two heads and must not double the pressure.
+        global_domain_loss = torch.stack(adv_losses).mean()
+        global_acc = torch.stack(adv_accs).mean()
 
         H = torch.stack(entropies)
         T = args.weight_temperature
@@ -189,11 +283,19 @@ def train_one_step(clip, flow, spectrogram, labels, domain_labels, args,
         loss = loss + args.domain_adv_loss_local * local_domain_loss
         loss = loss + args.domain_adv_loss_global * global_domain_loss
 
+    sim_stats = {}
+    if args.use_simmmdg:
+        sim_loss, sim_stats = simmmdg_terms(args, specifics, shareds, fusion_order,
+                                            labels, sim_proj, sim_translators)
+        if sim_loss is not None:
+            loss = loss + sim_loss
+
     if args.check_leak:
         check_gradient_leak(
             (('video', model_video), ('flow', model_flow), ('audio', model_audio),
              ('mm_cls', mm_cls), ('modal_disc', modal_disc), ('domain_disc', domain_disc),
-             ('domain_disc_global', domain_disc_global)),
+             ('domain_disc_global', domain_disc_global),
+             ('sim_proj', sim_proj), ('sim_translators', sim_translators)),
             optim)
 
     optim.zero_grad()
@@ -215,6 +317,13 @@ def train_one_step(clip, flow, spectrogram, labels, domain_labels, args,
         stats['L_dom_local'] = local_domain_loss.detach()   # already averaged over modalities
         stats['L_dom_global'] = global_domain_loss.detach()
         stats['domacc_global'] = global_acc
+        if len(adv_losses) > 1:
+            for role, adv_l, adv_a in zip(ADV_ROLES[len(adv_losses)], adv_losses, adv_accs):
+                stats[f'L_dom_adv_{role}'] = adv_l.detach()
+                stats[f'domacc_adv_{role}'] = adv_a
+    if args.use_simmmdg:
+        stats.update(sim_stats)
+        stats['sim_lam'] = torch.as_tensor(float(lam), device=labels.device, dtype=torch.float)
     return mm_pred, loss, stats
 
 def validate_one_step(clip, flow, spectrogram, labels, args, model_video, model_flow, model_audio, mm_cls, model_video_ema, model_flow_ema, model_audio_ema, mm_cls_ema, criterion):
@@ -244,14 +353,15 @@ def validate_one_step(clip, flow, spectrogram, labels, args, model_video, model_
             a_emd = model_audio.audnet.avg_pool(a_feat)
             a_emd = a_norm(a_emd)
 
-        if args.use_video and args.use_flow and args.use_audio:
-            feat = torch.cat((v_emd, a_emd, f_emd), dim=1)
-        elif args.use_video and args.use_flow:
-            feat = torch.cat((v_emd, f_emd), dim=1)
-        elif args.use_video and args.use_audio:
-            feat = torch.cat((v_emd, a_emd), dim=1)
-        elif args.use_flow and args.use_audio:
-            feat = torch.cat((f_emd, a_emd), dim=1)
+        embeddings = {}
+        if args.use_video:
+            embeddings['v'] = v_emd
+        if args.use_flow:
+            embeddings['f'] = f_emd
+        if args.use_audio:
+            embeddings['a'] = a_emd
+        # Same layout as training, including the SimMMDG [E_s ; E_c] reordering.
+        feat = build_eval_feature(args, embeddings)
 
         predict = mm_cls(feat)
         loss = criterion(predict, labels)
@@ -279,14 +389,15 @@ def validate_one_step(clip, flow, spectrogram, labels, args, model_video, model_
             a_emd = model_audio_ema.audnet.avg_pool(a_feat)
             a_emd = a_norm(a_emd)
 
-        if args.use_video and args.use_flow and args.use_audio:
-            feat = torch.cat((v_emd, a_emd, f_emd), dim=1)
-        elif args.use_video and args.use_flow:
-            feat = torch.cat((v_emd, f_emd), dim=1)
-        elif args.use_video and args.use_audio:
-            feat = torch.cat((v_emd, a_emd), dim=1)
-        elif args.use_flow and args.use_audio:
-            feat = torch.cat((f_emd, a_emd), dim=1)
+        embeddings = {}
+        if args.use_video:
+            embeddings['v'] = v_emd
+        if args.use_flow:
+            embeddings['f'] = f_emd
+        if args.use_audio:
+            embeddings['a'] = a_emd
+        # Same layout as training, including the SimMMDG [E_s ; E_c] reordering.
+        feat = build_eval_feature(args, embeddings)
 
         predict_ema = mm_cls_ema(feat)
         loss_ema = criterion(predict_ema, labels)
@@ -320,14 +431,15 @@ def test_one_step(clip, flow, spectrogram, labels, args, model_video_ema, model_
             a_emd = model_audio_ema.audnet.avg_pool(a_feat)
             a_emd = a_norm(a_emd)
 
-        if args.use_video and args.use_flow and args.use_audio:
-            feat = torch.cat((v_emd, a_emd, f_emd), dim=1)
-        elif args.use_video and args.use_flow:
-            feat = torch.cat((v_emd, f_emd), dim=1)
-        elif args.use_video and args.use_audio:
-            feat = torch.cat((v_emd, a_emd), dim=1)
-        elif args.use_flow and args.use_audio:
-            feat = torch.cat((f_emd, a_emd), dim=1)
+        embeddings = {}
+        if args.use_video:
+            embeddings['v'] = v_emd
+        if args.use_flow:
+            embeddings['f'] = f_emd
+        if args.use_audio:
+            embeddings['a'] = a_emd
+        # Same layout as training, including the SimMMDG [E_s ; E_c] reordering.
+        feat = build_eval_feature(args, embeddings)
 
         predict_ema = mm_cls_ema(feat)
         loss_ema = criterion(predict_ema, labels)
@@ -401,6 +513,195 @@ class GradientReversalLayer(torch.autograd.Function):
 
 def grad_reverse(feat, alpha):
     return GradientReversalLayer.apply(feat, alpha)
+
+
+# --------------------------------------------------------------------------
+# SimMMDG (Dong et al., "SimMMDG: A Simple and Effective Framework for
+# Multi-modal Domain Generalization"), integrated on top of the adversaries.
+# --------------------------------------------------------------------------
+
+def dann_lambda(progress):
+    """DANN schedule, Eq. of Ganin et al.: 0 at the start, 1 at the end."""
+    p = min(max(float(progress), 0.0), 1.0)
+    return 2.0 / (1.0 + math.exp(-10.0 * p)) - 1.0
+
+
+def domain_lambda(args, progress):
+    """GRL coefficient for the fusion domain discriminator."""
+    if not args.dann_ramp:
+        return args.alpha_domain
+    return args.adv_weight * dann_lambda(0.0 if progress is None else progress)
+
+
+def split_specific_shared(feat):
+    """Split an embedding in place, as the paper does: first half = shared,
+    second half = specific. Returns (E_s, E_c)."""
+    half = feat.size(1) // 2
+    return feat[:, half:], feat[:, :half]
+
+
+def fuse_split(specifics, shareds, order):
+    """[E_s ; E_c] per modality, concatenated -- the SimMMDG fusion vector."""
+    return torch.cat([torch.cat([specifics[m], shareds[m]], dim=1) for m in order], dim=1)
+
+
+def fusion_order_for(args):
+    """Modality order shared by train / validate / test."""
+    order = [m for m, on in (('v', args.use_video), ('a', args.use_audio),
+                             ('f', args.use_flow)) if on]
+    if order == ['a', 'f']:
+        order = ['f', 'a']
+    return order
+
+
+def build_eval_feature(args, embeddings):
+    """Fusion vector for evaluation; mirrors the training path exactly so that the
+    classifier sees the same layout it was trained on."""
+    order = fusion_order_for(args)
+    if args.use_simmmdg:
+        specifics, shareds = {}, {}
+        for m in order:
+            specifics[m], shareds[m] = split_specific_shared(embeddings[m])
+        return fuse_split(specifics, shareds, order)
+    return torch.cat([embeddings[m] for m in order], dim=1)
+
+
+ADV_ROLES = {2: ('specific', 'shared')}   # role order of the 'both' input list
+
+
+def adv_inputs(args, order, specifics, shareds, fused_clean):
+    """The tensor(s) the fusion-level domain adversary reads, per --adv_target."""
+    if args.adv_target == 'fused' or specifics is None:
+        return [fused_clean]
+    shared_cat = torch.cat([shareds[m] for m in order], dim=1)
+    specific_cat = torch.cat([specifics[m] for m in order], dim=1)
+    if args.adv_target == 'shared':
+        return [shared_cat]
+    if args.adv_target == 'specific':
+        return [specific_cat]
+    return [specific_cat, shared_cat]     # 'both': two heads, mean of their losses
+
+
+def adv_head_dims(args, input_dim):
+    """Input width of each fusion-level discriminator under --adv_target."""
+    chunk = input_dim // 2
+    return {'fused': [input_dim], 'shared': [chunk], 'specific': [chunk],
+            'both': [chunk, chunk]}[args.adv_target]
+
+
+def supcon_loss(z, labels, temperature):
+    """Eq. 2: multi-modal supervised contrastive loss.
+
+    z      : (M*B, D) projected modality-shared features, modalities stacked
+    labels : (M*B,)   labels repeated once per modality
+    Positives for i are all j != i with the same label, across modalities.
+    """
+    z = F.normalize(z, dim=1, eps=1e-8)
+    logits = (z @ z.t()) / temperature
+    n = z.size(0)
+    eye = torch.eye(n, dtype=torch.bool, device=z.device)
+    logits = logits.masked_fill(eye, float('-inf'))
+    log_prob = logits - torch.logsumexp(logits, dim=1, keepdim=True)
+
+    positive = (labels.unsqueeze(0) == labels.unsqueeze(1)) & ~eye
+    counts = positive.sum(1)
+    keep = counts > 0
+    if not keep.any():
+        return z.sum() * 0.0
+    # masked_fill (not multiply) so the -inf diagonal does not turn into nan
+    per_sample = -log_prob.masked_fill(~positive, 0.0).sum(1)[keep] / counts[keep].float()
+    return per_sample.mean()
+
+
+def distance_loss(specifics, shareds, unnormalized=False):
+    """Eq. 3. The paper maximises ||E_s - E_c||^2, so the returned loss is its
+    negative. Scaled per dimension (MSE) unless unnormalized, because the raw sum
+    is O(d) and would swamp the paper's lambda_dis = 0.7.
+
+    Returns (loss, mean squared distance) -- the distance is logged.
+    """
+    terms = []
+    for s, c in zip(specifics, shareds):
+        diff = (s - c).pow(2)
+        terms.append(diff.sum(dim=1).mean() if unnormalized else diff.mean())
+    dist = torch.stack(terms).mean()
+    return -dist, dist
+
+
+def translation_loss(specifics, shareds, order, translators, grad_target=False):
+    """Eq. 4: mean over the M(M-1) ordered pairs of ||MLP_{i->j}(E^i) - E^j||^2."""
+    terms = []
+    for i in order:
+        src = torch.cat([specifics[i], shareds[i]], dim=1)
+        for j in order:
+            if i == j:
+                continue
+            dst = torch.cat([specifics[j], shareds[j]], dim=1)
+            if not grad_target:
+                dst = dst.detach()
+            terms.append(F.mse_loss(translators[f'{i}_to_{j}'](src), dst))
+    if not terms:
+        return None
+    return torch.stack(terms).mean()
+
+
+def simmmdg_terms(args, specifics, shareds, order, labels, sim_proj, sim_translators):
+    """Weighted SimMMDG regularisers that are enabled, plus the terms to log.
+
+    Returns (loss or None, stats dict). A term is skipped when its weight is 0 and
+    Proj / the translators are None when they were not built, so --sim_dis 0 costs
+    nothing beyond the (cheap, always logged) split geometry.
+    """
+    terms, info = [], {}
+
+    # Always report how far the two halves have moved apart: it is what tells you
+    # whether the split is doing anything, even when the loss on it is disabled.
+    _, sim_dist = distance_loss([specifics[m] for m in order],
+                                [shareds[m] for m in order],
+                                args.sim_dis_unnormalized)
+    info['sim_dist'] = sim_dist.detach()
+
+    if sim_proj is not None:
+        z = torch.cat([sim_proj[m](shareds[m]) for m in order], dim=0)
+        z_labels = labels.repeat(len(order))
+        sim_con = supcon_loss(z, z_labels, args.sim_temperature)
+        terms.append(args.sim_con * sim_con)
+        info['L_sim_con'] = sim_con.detach()
+
+    if args.sim_dis > 0:
+        sim_dis, _ = distance_loss([specifics[m] for m in order],
+                                   [shareds[m] for m in order],
+                                   args.sim_dis_unnormalized)
+        terms.append(args.sim_dis * sim_dis)
+        info['L_sim_dis'] = sim_dis.detach()
+
+    if sim_translators is not None:
+        sim_trans = translation_loss(specifics, shareds, order, sim_translators,
+                                     args.sim_trans_grad_target)
+        if sim_trans is not None:
+            terms.append(args.sim_trans * sim_trans)
+            info['L_sim_trans'] = sim_trans.detach()
+
+    if not terms:
+        return None, info
+    return torch.stack(terms).sum(), info
+
+
+def make_sim_projector(shared_dim, proj_dim, hidden):
+    """Proj of Eq. 2: two hidden layers, output D_P."""
+    return nn.Sequential(
+        nn.Linear(shared_dim, hidden), nn.ReLU(),
+        nn.Linear(hidden, hidden), nn.ReLU(),
+        nn.Linear(hidden, proj_dim))
+
+
+def make_sim_translator(src_dim, dst_dim, hidden):
+    """MLP_{E_i -> E_j} of Eq. 4: two hidden layers."""
+    return nn.Sequential(
+        nn.Linear(src_dim, hidden), nn.ReLU(),
+        nn.Linear(hidden, hidden), nn.ReLU(),
+        nn.Linear(hidden, dst_dim))
+
 
 def fixed_modality_dropout(embeddings, drop_probability):
     if not 0.0 <= drop_probability < 1.0:
@@ -532,6 +833,53 @@ if __name__ == '__main__':
              'omitted instead of being logged as zeros')
     parser.add_argument('--domain_adv_loss_local', type=float, default=0.5)
     parser.add_argument('--domain_adv_loss_global', type=float, default=0.5)
+
+    # SimMMDG regularisers (added on top of the adversarial terms, see header)
+    parser.add_argument('--use_simmmdg', action='store_true',
+        help='add the SimMMDG split regularisers: supervised contrastive on the '
+             'modality-shared halves (L_con) and the specific/shared distance loss '
+             '(L_dis), and feed the classifier and the fusion domain head the '
+             '[E_s ; E_c] fusion. The translation module is off unless '
+             '--sim_use_trans is given')
+    parser.add_argument('--sim_con', type=float, default=3.0,
+        help='weight of L_con (paper: 3.0); 0 = skip it and do not build Proj')
+    parser.add_argument('--sim_dis', type=float, default=0.7,
+        help='weight of L_dis (paper: 0.7); 0 = skip it (the split geometry is '
+             'still logged as sim_dist)')
+    parser.add_argument('--sim_use_trans', action='store_true',
+        help='also train the cross-modal translation module (Eq. 4): M(M-1) extra '
+             '2x2048 MLPs. Off by default; it does not test the feature split')
+    parser.add_argument('--sim_trans', type=float, default=0.1,
+        help='weight of L_trans (paper: 0.1); only used with --sim_use_trans')
+    parser.add_argument('--sim_temperature', type=float, default=0.1,
+        help='temperature of the supervised contrastive loss (paper: 0.1)')
+    parser.add_argument('--sim_proj_dim', type=int, default=128,
+        help='output size D_P of Proj in L_con (paper: 128)')
+    parser.add_argument('--sim_hidden', type=int, default=2048,
+        help='hidden width of Proj (and of the translators with --sim_use_trans); '
+             'the paper uses 2048, lower it if the extra parameters do not fit')
+    parser.add_argument('--sim_dis_unnormalized', action='store_true',
+        help='use the raw sum over dimensions in L_dis instead of the per-dimension '
+             'mean; the raw sum is O(d) larger and will dominate the objective')
+    parser.add_argument('--sim_trans_grad_target', action='store_true',
+        help='let the translation targets receive gradient (default: detached)')
+
+    # Where the fusion-level domain adversary is applied
+    parser.add_argument('--adv_target', default='fused',
+        choices=['fused', 'shared', 'specific', 'both'],
+        help='what the fusion domain discriminator reads: the whole [E_s ; E_c] '
+             'fusion (fused, the released behaviour), only the E_c halves (shared), '
+             'only the E_s halves (specific), or both halves with two separate '
+             'discriminators whose losses are averaged (both). The last three need '
+             '--use_simmmdg')
+
+    # DANN schedule on the fusion domain discriminator
+    parser.add_argument('--dann_ramp', action='store_true',
+        help='ramp the GRL coefficient of the fusion domain discriminator with '
+             'lambda(p) = 2/(1+exp(-10p)) - 1 instead of the constant --alpha_domain')
+    parser.add_argument('--adv_weight', type=float, default=1.0,
+        help='peak value of the DANN ramp (only with --dann_ramp)')
+
     parser.add_argument("--seed", type=int, default=0)
 
     # Modality Settings
@@ -563,6 +911,9 @@ if __name__ == '__main__':
         parser.error('At least two modalities must be enabled.')
     if args.weight_temperature <= 0:
         parser.error('--weight_temperature must be positive.')
+    if args.adv_target != 'fused' and not args.use_simmmdg:
+        parser.error('--adv_target other than fused needs --use_simmmdg '
+                     '(the halves only exist when the features are split)')
 
     # fix seed
     random.seed(args.seed)
@@ -634,11 +985,38 @@ if __name__ == '__main__':
     }).cuda()
     modal_disc = Classifier(args.project_out_dim, args.num_modals).cuda()
     domain_disc = DomainClassifier(args.project_out_dim, args.num_domains).cuda()
-    domain_disc_global = PredHead(
-        input_dim=input_dim,
-        out_dim=args.num_domains,
-        hidden=args.hidden_dim,
-    ).cuda()
+    # One head on the whole fusion by default; with --adv_target shared/specific/both
+    # the heads read half-width chunks (all embedding widths are even, so
+    # sum(d)//2 == sum(d//2) and the shared/specific concatenations are that wide).
+    if args.adv_target != 'fused':
+        for name, dim in embedding_dims.items():
+            if dim % 2:
+                raise ValueError(f'--adv_target {args.adv_target} needs even embedding '
+                                 f'widths, got {name}={dim}')
+    domain_disc_global = nn.ModuleList([
+        PredHead(input_dim=d, out_dim=args.num_domains, hidden=args.hidden_dim)
+        for d in adv_head_dims(args, input_dim)]).cuda()
+
+    # SimMMDG: Proj per modality (the shared half has half the embedding width, so
+    # the input sizes differ) and, only with --sim_use_trans, one translation MLP per
+    # ordered modality pair. The fusion vector keeps the full width, so mm_cls and
+    # domain_disc_global are unchanged when --use_simmmdg is on.
+    use_sim_trans = args.use_simmmdg and args.sim_use_trans and args.sim_trans > 0
+    if args.use_simmmdg:
+        for name, dim in embedding_dims.items():
+            if dim % 2:
+                raise ValueError(f'--use_simmmdg needs an even embedding width, got {name}={dim}')
+        sim_proj = nn.ModuleDict({
+            name: make_sim_projector(dim // 2, args.sim_proj_dim, args.sim_hidden)
+            for name, dim in embedding_dims.items()
+        }).cuda() if args.sim_con > 0 else None
+        sim_translators = nn.ModuleDict({
+            f'{i}_to_{j}': make_sim_translator(embedding_dims[i], embedding_dims[j],
+                                               args.sim_hidden)
+            for i in embedding_dims for j in embedding_dims if i != j
+        }).cuda() if use_sim_trans else None
+    else:
+        sim_proj, sim_translators = None, None
 
     # create save file
     if len(args.source_domain) == 1:
@@ -687,6 +1065,11 @@ if __name__ == '__main__':
         # --no_modal_adv removes these from the optimizer as well, so the setup line
         # reports the parameters that actually train.
         params = params + list(modal_projectors.parameters()) + list(modal_disc.parameters())
+    if args.use_simmmdg:
+        # sim_proj / sim_translators are None when the corresponding term is off
+        for module in (sim_proj, sim_translators):
+            if module is not None:
+                params = params + list(module.parameters())
     if args.use_video:
         params = params + list(model_video.module.backbone.fast_path.layer4.parameters()) + list(model_video.module.backbone.slow_path.layer4.parameters()) + list(v_cls.parameters())
     if args.use_flow:
@@ -700,6 +1083,21 @@ if __name__ == '__main__':
           f'in {len(params)} tensors; modalities={args.num_modals}, '
           f'domains={args.num_domains}, ema={ema_state}, '
           f'modal_adv={"on" if args.use_modal_adv else "off"}', flush=True)
+    if args.use_simmmdg:
+        n_sim = sum(sum(p.numel() for p in module.parameters())
+                    for module in (sim_proj, sim_translators) if module is not None)
+        lam_note = (f'DANN ramp to {args.adv_weight:g}' if args.dann_ramp
+                    else f'constant {args.alpha_domain:g}')
+        print(f'[setup] --use_simmmdg: +{n_sim} parameters; con={args.sim_con:g}'
+              f'{" (Proj built)" if sim_proj is not None else " (no Proj)"}, '
+              f'dis={args.sim_dis:g}, trans={args.sim_trans:g}'
+              f'{" (translators built)" if sim_translators is not None else " (off)"}, '
+              f'tau={args.sim_temperature:g}, fusion domain GRL = {lam_note}', flush=True)
+    if args.adv_target != 'fused':
+        dims = [h.enc_net[0].in_features for h in domain_disc_global]
+        print(f'[setup] --adv_target {args.adv_target}: '
+              f'{len(dims)} fusion discriminator(s) over widths {dims}, '
+              f'losses averaged', flush=True)
     if not args.use_ema:
         print('[setup] --no_ema: no shadow copies, no EMA updates; validation '
               'selection, the per-epoch tgt pass and the final test all use the '
@@ -788,10 +1186,14 @@ if __name__ == '__main__':
                     for step_index, (clip, flow, spectrogram, labels, domain_labels) in enumerate(dataloaders[split]):
                         batch_count = labels.size(0)
                         if is_train:
+                            progress = ((epoch_i - 1)
+                                        + step_index / max(len(dataloaders[split]), 1)) / args.nepochs
                             predict1, loss, stats = train_one_step(
                                 clip, flow, spectrogram, labels, domain_labels, args,
                                 model_video, model_flow, model_audio, mm_cls,
-                                criterion, optim)
+                                criterion, optim,
+                                sim_proj=sim_proj, sim_translators=sim_translators,
+                                progress=progress)
                             acc_stats.add(stats)
                             if args.use_ema:
                                 if args.use_video:
@@ -849,6 +1251,13 @@ if __name__ == '__main__':
                             save['model_flow_ema_state_dict'] = model_flow_ema.state_dict()
                         if args.use_audio:
                             save['model_audio_ema_state_dict'] = model_audio_ema.state_dict()
+                        if args.use_simmmdg:
+                            # not used at inference, kept so the checkpoint documents
+                            # the SimMMDG heads (and supports Eq. 9 later)
+                            if sim_proj is not None:
+                                save['sim_proj_state_dict'] = sim_proj.state_dict()
+                            if sim_translators is not None:
+                                save['sim_translators_state_dict'] = sim_translators.state_dict()
                         torch.save(save, model_path)
 
                 if is_train:
