@@ -589,6 +589,159 @@ def adv_head_dims(args, input_dim):
             'both': [chunk, chunk]}[args.adv_target]
 
 
+# --------------------------------------------------------------------------
+# --contrib_analysis: modality contribution to the fusion loss, on the
+# checkpoint, over the held-out source validation split.
+#
+#   delta_m = CE(modality m zeroed) - CE(both modalities)
+#
+# Positive means removing m raises the loss, i.e. m helps. Zeroing a modality's
+# embedding block is exactly what fixed_modality_dropout does during training, so
+# every condition stays in-distribution (the network has seen zeroed blocks).
+# --------------------------------------------------------------------------
+
+def modality_embeddings(args, clip, flow, spectrogram,
+                        model_video, model_flow, model_audio):
+    """Per-modality embeddings, exactly as validate_one_step / test_one_step build them."""
+    emb = {}
+    with torch.no_grad():
+        if args.use_video:
+            x_slow, x_fast = model_video.module.backbone.get_feature(clip)
+            v_feat = model_video.module.backbone.get_predict((x_slow, x_fast))
+            emb['v'] = v_norm(model_video.module.backbone.avg_pool(v_feat))
+        if args.use_flow:
+            f_feat = model_flow.module.backbone.get_feature(flow)
+            f_feat = model_flow.module.backbone.get_predict(f_feat)
+            emb['f'] = f_norm(model_flow.module.backbone.avg_pool(f_feat))
+        if args.use_audio:
+            a_feat = model_audio.audnet.get_feature(spectrogram)
+            a_feat = model_audio.audnet.get_predict(a_feat)
+            emb['a'] = a_norm(model_audio.audnet.avg_pool(a_feat))
+    return emb
+
+
+def fusion_ce_variants(args, emb, labels, mm_cls):
+    """Per-sample fusion CE: with everything, and with each modality zeroed."""
+    order = fusion_order_for(args)
+    out = {}
+    for removed in [None] + order:
+        feats = {k: (torch.zeros_like(v) if k == removed else v) for k, v in emb.items()}
+        logits = mm_cls(build_eval_feature(args, feats))
+        out[None if removed is None else removed] = (
+            F.cross_entropy(logits, labels, reduction='none').detach().cpu(),
+            logits.argmax(1).detach().cpu())
+    return out
+
+
+def _boot_ci(values, rng, iters):
+    """Percentile bootstrap CI of the mean of `values` (numpy array)."""
+    n = len(values)
+    if n < 2 or iters <= 0:
+        return float('nan'), float('nan')
+    idx = rng.integers(0, n, size=(iters, n))
+    means = values[idx].mean(axis=1)
+    return float(np.percentile(means, 2.5)), float(np.percentile(means, 97.5))
+
+
+def modality_contribution(args, dataloader, models, mm_cls, bootstrap=2000,
+                          min_group=10, out_path=None):
+    """Delta_m grouped by source domain, class and (domain, class).
+
+    models = (model_video, model_flow, model_audio) -- pass the EMA ones, i.e. the
+    weights the final test uses. Returns the list of table rows.
+    """
+    model_video, model_flow, model_audio = models
+    order = fusion_order_for(args)
+    ce, hit, dom_ids, cls_ids = {}, {}, [], []
+    for m in [None] + order:
+        ce[m], hit[m] = [], []
+    for (clip, flow, spectrogram, labels, domain_labels) in dataloader:
+        if args.use_video:
+            clip = clip['imgs'].cuda().squeeze(1)
+        if args.use_flow:
+            flow = flow['imgs'].cuda().squeeze(1)
+        if args.use_audio:
+            spectrogram = spectrogram.unsqueeze(1).cuda()
+        with torch.no_grad():
+            emb = modality_embeddings(args, clip, flow, spectrogram,
+                                      model_video, model_flow, model_audio)
+            variants = fusion_ce_variants(args, emb, labels.cuda(), mm_cls)
+        for key, (ce_k, pred_k) in variants.items():
+            ce[key].append(ce_k)
+            hit[key].append((pred_k == labels).float())
+        dom_ids.append(domain_labels.clone())
+        cls_ids.append(labels.clone())
+
+    ce = {k: torch.cat(v).numpy().astype(np.float64) for k, v in ce.items()}
+    hit = {k: torch.cat(v).numpy().astype(np.float64) for k, v in hit.items()}
+    dom = torch.cat(dom_ids).numpy().astype(int)
+    cls = torch.cat(cls_ids).numpy().astype(int)
+    dom_names = {i: n for i, n in enumerate(args.source_domain)}
+
+    scopes = [('overall', 'all', np.ones(len(cls), dtype=bool))]
+    for d in sorted(set(dom.tolist())):
+        scopes.append(('domain', dom_names.get(d, str(d)), dom == d))
+    for c in sorted(set(cls.tolist())):
+        scopes.append(('class', f'class{c}', cls == c))
+    for d in sorted(set(dom.tolist())):
+        for c in sorted(set(cls.tolist())):
+            mask = (dom == d) & (cls == c)
+            if mask.sum() >= min_group:
+                scopes.append(('domain_class', f'{dom_names.get(d, d)}/class{c}', mask))
+
+    rng = np.random.default_rng(1000 + int(args.seed))
+    rows = []
+    for scope, group, mask in scopes:
+        n = int(mask.sum())
+        if n < 2 or n < min_group and scope != 'overall':
+            continue
+        row = {'scope': scope, 'group': group, 'n': n,
+               'ce_both': float(ce[None][mask].mean()),
+               'acc_both': float(hit[None][mask].mean())}
+        for m in order:
+            delta = ce[m][mask] - ce[None][mask]       # per-sample, paired
+            lo, hi = _boot_ci(delta, rng, bootstrap)
+            row[f'ce_no_{m}'] = float(ce[m][mask].mean())
+            row[f'delta_{m}'] = float(delta.mean())
+            row[f'delta_{m}_lo'] = lo
+            row[f'delta_{m}_hi'] = hi
+            row[f'acc_no_{m}'] = float(hit[m][mask].mean())
+        rows.append(row)
+
+    # ---- report ---------------------------------------------------------
+    def fmt(v):
+        return '   nan' if v != v else f'{v:+.4f}'
+
+    print(f'[contrib] modality contribution on the held-out source validation split '
+          f'(n={len(cls)}); delta_m = CE(m zeroed) - CE(both), positive = m helps',
+          flush=True)
+    head = f'{"scope":13s} {"group":22s} {"n":>4s} {"CE_both":>7s} {"acc":>6s}'
+    for m in order:
+        head += f' | delta_{m} [95% CI]'.rjust(26)
+    print(head, flush=True)
+    for row in rows:
+        line = (f'{row["scope"]:13s} {row["group"]:22s} {row["n"]:4d} '
+                f'{row["ce_both"]:7.4f} {row["acc_both"]:6.3f}')
+        for m in order:
+            line += (f' | {fmt(row[f"delta_{m}"])} '
+                     f'[{fmt(row[f"delta_{m}_lo"])},{fmt(row[f"delta_{m}_hi"])}]').rjust(26)
+        print(line, flush=True)
+
+    if out_path:
+        cols = (['scope', 'group', 'n', 'ce_both', 'acc_both']
+                + [c for m in order for c in
+                   (f'ce_no_{m}', f'delta_{m}', f'delta_{m}_lo', f'delta_{m}_hi',
+                    f'acc_no_{m}')])
+        with open(out_path, 'w') as handle:
+            handle.write(','.join(cols) + '\n')
+            for row in rows:
+                handle.write(','.join(
+                    str(row[c]) if c in ('scope', 'group', 'n') else f'{row[c]:.6f}'
+                    for c in cols) + '\n')
+        print(f'[contrib] wrote {out_path}', flush=True)
+    return rows
+
+
 def supcon_loss(z, labels, temperature):
     """Eq. 2: multi-modal supervised contrastive loss.
 
@@ -879,6 +1032,18 @@ if __name__ == '__main__':
              'lambda(p) = 2/(1+exp(-10p)) - 1 instead of the constant --alpha_domain')
     parser.add_argument('--adv_weight', type=float, default=1.0,
         help='peak value of the DANN ramp (only with --dann_ramp)')
+
+    # Post-hoc modality-contribution analysis on the best checkpoint
+    parser.add_argument('--contrib_analysis', action='store_true',
+        help='after the final test, measure each modality\'s contribution to the '
+             'fusion loss on the held-out source validation split: per-sample CE with '
+             'both modalities and with each one zeroed, delta_m = CE(m zeroed) - '
+             'CE(both), grouped by source domain, class and (domain, class) with '
+             'bootstrap CIs. Writes <log>_contrib.csv')
+    parser.add_argument('--contrib_bootstrap', type=int, default=2000,
+        help='bootstrap resamples for the contribution CIs (0 = no CI)')
+    parser.add_argument('--contrib_min_group', type=int, default=10,
+        help='skip (domain, class) cells with fewer samples than this')
 
     parser.add_argument("--seed", type=int, default=0)
 
@@ -1330,5 +1495,27 @@ if __name__ == '__main__':
             print(f'Test {target_name} loss={test_loss:.4f} acc={test_acc:.4f}', flush=True)
             f.write("test {}, {}, {}\n".format(target_name, test_loss, test_acc))
             f.flush()
+
+        # ---- post-hoc modality contribution on the same (best) checkpoint ----
+        if args.contrib_analysis:
+            contrib_path = log_path.replace('.csv', '_contrib.csv')
+            print(f'[contrib] best checkpoint: epoch {BestEpoch}, '
+                  f'val acc {BestValAcc:.4f}', flush=True)
+            rows = modality_contribution(
+                args, validate_dataloader,
+                (model_video_ema, model_flow_ema, model_audio_ema), mm_cls_ema,
+                bootstrap=args.contrib_bootstrap,
+                min_group=args.contrib_min_group,
+                out_path=contrib_path)
+            overall = next((r for r in rows if r['scope'] == 'overall'), None)
+            if overall is not None:
+                f.write('contrib, {}, ce_both {:.5f}, '.format(
+                    overall['n'], overall['ce_both']))
+                for m in fusion_order_for(args):
+                    f.write('delta_{} {:.5f} [{:.5f},{:.5f}], '.format(
+                        m, overall[f'delta_{m}'], overall[f'delta_{m}_lo'],
+                        overall[f'delta_{m}_hi']))
+                f.write('\n')
+                f.flush()
 
         print('Checkpoint kept at', model_path, flush=True)
