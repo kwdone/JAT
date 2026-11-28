@@ -643,18 +643,19 @@ def _boot_ci(values, rng, iters):
     return float(np.percentile(means, 2.5)), float(np.percentile(means, 97.5))
 
 
-def modality_contribution(args, dataloader, models, mm_cls, bootstrap=2000,
-                          min_group=10, out_path=None):
-    """Delta_m grouped by source domain, class and (domain, class).
+def collect_contrib_samples(args, dataloader, models, mm_cls, split_name, domain_names):
+    """Per-sample CE / correctness for 'both' and for each modality zeroed.
 
-    models = (model_video, model_flow, model_audio) -- pass the EMA ones, i.e. the
-    weights the final test uses. Returns the list of table rows.
+    models = (model_video, model_flow, model_audio); pass the EMA ones, i.e. the
+    weights the final test uses. Loaders run with shuffle=False, so row i is the
+    same sample across runs with the same datapath: the dumps are pairable.
     """
     model_video, model_flow, model_audio = models
     order = fusion_order_for(args)
-    ce, hit, dom_ids, cls_ids = {}, {}, [], []
-    for m in [None] + order:
-        ce[m], hit[m] = [], []
+    ce, correct = {None: []}, {None: []}
+    for m in order:
+        ce[m], correct[m] = [], []
+    labels_all, dom_all = [], []
     for (clip, flow, spectrogram, labels, domain_labels) in dataloader:
         if args.use_video:
             clip = clip['imgs'].cuda().squeeze(1)
@@ -668,34 +669,52 @@ def modality_contribution(args, dataloader, models, mm_cls, bootstrap=2000,
             variants = fusion_ce_variants(args, emb, labels.cuda(), mm_cls)
         for key, (ce_k, pred_k) in variants.items():
             ce[key].append(ce_k)
-            hit[key].append((pred_k == labels).float())
-        dom_ids.append(domain_labels.clone())
-        cls_ids.append(labels.clone())
+            correct[key].append((pred_k == labels))
+        labels_all.append(labels.clone())
+        dom_all.append(domain_labels.clone())
+    return {
+        'split': split_name,
+        'order': order,
+        'domain_names': domain_names,
+        'ce': {k: torch.cat(v).numpy().astype(np.float64) for k, v in ce.items()},
+        'correct': {k: torch.cat(v).numpy().astype(bool) for k, v in correct.items()},
+        'labels': torch.cat(labels_all).numpy().astype(int),
+        'domains': torch.cat(dom_all).numpy().astype(int),
+    }
 
-    ce = {k: torch.cat(v).numpy().astype(np.float64) for k, v in ce.items()}
-    hit = {k: torch.cat(v).numpy().astype(np.float64) for k, v in hit.items()}
-    dom = torch.cat(dom_ids).numpy().astype(int)
-    cls = torch.cat(cls_ids).numpy().astype(int)
-    dom_names = {i: n for i, n in enumerate(args.source_domain)}
+
+def summarize_contrib(args, data, bootstrap, min_group):
+    """Group the per-sample deltas by overall / domain / class / (domain, class).
+
+    With a single domain (a target split) the domain and domain_class rows would
+    duplicate the class rows, so they are skipped.
+    """
+    order, ce, hit = data['order'], data['ce'], data['correct']
+    dom, cls = data['domains'], data['labels']
+    dom_names = data['domain_names']
+    multi_domain = len(set(dom.tolist())) > 1
 
     scopes = [('overall', 'all', np.ones(len(cls), dtype=bool))]
-    for d in sorted(set(dom.tolist())):
-        scopes.append(('domain', dom_names.get(d, str(d)), dom == d))
+    if multi_domain:
+        for d in sorted(set(dom.tolist())):
+            scopes.append(('domain', dom_names.get(d, str(d)), dom == d))
     for c in sorted(set(cls.tolist())):
         scopes.append(('class', f'class{c}', cls == c))
-    for d in sorted(set(dom.tolist())):
-        for c in sorted(set(cls.tolist())):
-            mask = (dom == d) & (cls == c)
-            if mask.sum() >= min_group:
-                scopes.append(('domain_class', f'{dom_names.get(d, d)}/class{c}', mask))
+    if multi_domain:
+        for d in sorted(set(dom.tolist())):
+            for c in sorted(set(cls.tolist())):
+                mask = (dom == d) & (cls == c)
+                if mask.sum() >= min_group:
+                    scopes.append(('domain_class', f'{dom_names.get(d, d)}/class{c}',
+                                   mask))
 
     rng = np.random.default_rng(1000 + int(args.seed))
     rows = []
     for scope, group, mask in scopes:
         n = int(mask.sum())
-        if n < 2 or n < min_group and scope != 'overall':
+        if n < 2 or (n < min_group and scope != 'overall'):
             continue
-        row = {'scope': scope, 'group': group, 'n': n,
+        row = {'split': data['split'], 'scope': scope, 'group': group, 'n': n,
                'ce_both': float(ce[None][mask].mean()),
                'acc_both': float(hit[None][mask].mean())}
         for m in order:
@@ -707,28 +726,227 @@ def modality_contribution(args, dataloader, models, mm_cls, bootstrap=2000,
             row[f'delta_{m}_hi'] = hi
             row[f'acc_no_{m}'] = float(hit[m][mask].mean())
         rows.append(row)
+    return rows
 
-    # ---- report ---------------------------------------------------------
-    def fmt(v):
-        return '   nan' if v != v else f'{v:+.4f}'
 
-    print(f'[contrib] modality contribution on the held-out source validation split '
-          f'(n={len(cls)}); delta_m = CE(m zeroed) - CE(both), positive = m helps',
+def complementarity(data):
+    """Pairwise 'unique sufficiency' counts between the single-modality conditions.
+
+    correct[b] is the prediction with modality b zeroed (i.e. 'a alone' for the
+    pair (a, b)), so only_a = correct[b] & ~correct[a] counts the samples that the
+    a-only view gets right and the b-only view gets wrong: a's unique headroom.
+    """
+    order, hit = data['order'], data['correct']
+    out = []
+    for i in range(len(order)):
+        for j in range(i + 1, len(order)):
+            a, b = order[i], order[j]
+            both = hit[a] & hit[b]
+            neither = ~hit[a] & ~hit[b]
+            out.append({
+                'a': a, 'b': b, 'n': int(len(hit[a])),
+                'both_right': int(both.sum()),
+                'only_a': int((hit[b] & ~hit[a]).sum()),
+                'only_b': int((hit[a] & ~hit[b]).sum()),
+                'neither': int(neither.sum()),
+                'union_right': int((hit[a] | hit[b]).sum()),
+            })
+    return out
+
+
+def _ks_stat(a, b):
+    """Two-sample Kolmogorov-Smirnov statistic (no scipy needed)."""
+    a, b = np.sort(a), np.sort(b)
+    grid = np.unique(np.concatenate([a, b]))
+    ca = np.searchsorted(a, grid, side='right') / len(a)
+    cb = np.searchsorted(b, grid, side='right') / len(b)
+    return float(np.max(np.abs(ca - cb)))
+
+
+def _wasserstein1(a, b, n=2000):
+    """1-D Wasserstein-1 (earth mover) distance between two samples."""
+    q = (np.arange(n) + 0.5) / n
+    return float(np.mean(np.abs(np.quantile(a, q) - np.quantile(b, q))))
+
+
+def compare_splits(args, datasets, bootstrap, min_group):
+    """Does the modality-usefulness distribution differ between two splits?
+
+    Compares the per-sample delta_m = CE(m zeroed) - CE(both) of the reference
+    split (source validation) against each other split (a target), class-matched so
+    that a difference in class prevalence cannot masquerade as a change in modality
+    usefulness. Per modality and group it reports:
+      diff        mean(delta on the other split) - mean(delta on the reference),
+                  with an independent two-sample bootstrap CI
+      share_neg   fraction of samples for which removing m HELPS (delta < 0)
+      ks / w1     how far apart the two per-sample distributions are, not just
+                  their means
+    """
+    ref = datasets[0]
+    rng = np.random.default_rng(2000 + int(args.seed))
+    rows = []
+    for data in datasets[1:]:
+        scopes = [('overall', 'all',
+                   np.ones(len(ref['labels']), dtype=bool),
+                   np.ones(len(data['labels']), dtype=bool))]
+        shared_classes = sorted(set(ref['labels'].tolist()) & set(data['labels'].tolist()))
+        for c in shared_classes:
+            scopes.append(('class', f'class{c}', ref['labels'] == c, data['labels'] == c))
+        for scope, group, mask_ref, mask_cmp in scopes:
+            n_ref, n_cmp = int(mask_ref.sum()), int(mask_cmp.sum())
+            if n_ref < min_group or n_cmp < min_group:
+                continue
+            for m in ref['order']:
+                d_ref = ref['ce'][m][mask_ref] - ref['ce'][None][mask_ref]
+                d_cmp = data['ce'][m][mask_cmp] - data['ce'][None][mask_cmp]
+                diff = float(d_cmp.mean() - d_ref.mean())
+                lo = hi = float('nan')
+                if bootstrap > 0:
+                    br = d_ref[rng.integers(0, n_ref, size=(bootstrap, n_ref))].mean(1)
+                    bc = d_cmp[rng.integers(0, n_cmp, size=(bootstrap, n_cmp))].mean(1)
+                    delta_boot = bc - br
+                    lo = float(np.percentile(delta_boot, 2.5))
+                    hi = float(np.percentile(delta_boot, 97.5))
+                rows.append({
+                    'ref_split': ref['split'], 'cmp_split': data['split'],
+                    'scope': scope, 'group': group, 'modality': m,
+                    'n_ref': n_ref, 'n_cmp': n_cmp,
+                    'mean_ref': float(d_ref.mean()), 'mean_cmp': float(d_cmp.mean()),
+                    'diff': diff, 'diff_lo': lo, 'diff_hi': hi,
+                    'median_ref': float(np.median(d_ref)),
+                    'median_cmp': float(np.median(d_cmp)),
+                    'share_neg_ref': float((d_ref < 0).mean()),
+                    'share_neg_cmp': float((d_cmp < 0).mean()),
+                    'share_neg_diff': float((d_cmp < 0).mean() - (d_ref < 0).mean()),
+                    'ks': _ks_stat(d_ref, d_cmp),
+                    'w1': _wasserstein1(d_ref, d_cmp),
+                    'acc_both_ref': float(ref['correct'][None][mask_ref].mean()),
+                    'acc_both_cmp': float(data['correct'][None][mask_cmp].mean()),
+                })
+    return rows
+
+
+def dump_contrib_samples(path, datasets):
+    """One row per sample and condition, so paired tests need no retraining."""
+    order = datasets[0]['order']
+    cols = ['split', 'row', 'label', 'domain', 'ce_both']
+    cols += [f'ce_no_{m}' for m in order]
+    cols += ['correct_both'] + [f'correct_no_{m}' for m in order]
+    cols += [f'delta_{m}' for m in order]
+    with open(path, 'w') as handle:
+        handle.write(','.join(cols) + '\n')
+        for data in datasets:
+            n = len(data['labels'])
+            for i in range(n):
+                row = [data['split'], str(i), str(data['labels'][i]),
+                       str(data['domains'][i]), f"{data['ce'][None][i]:.6f}"]
+                row += [f"{data['ce'][m][i]:.6f}" for m in order]
+                row += [str(int(data['correct'][None][i]))]
+                row += [str(int(data['correct'][m][i])) for m in order]
+                row += [f"{data['ce'][m][i] - data['ce'][None][i]:.6f}" for m in order]
+                handle.write(','.join(row) + '\n')
+
+
+def contribution_pass(args, splits, models, mm_cls, bootstrap=2000, min_group=10,
+                      out_path=None, samples_path=None, compare_path=None):
+    """Run the three conditions on every split, then summarise, dump and report.
+
+    splits: list of (split_name, dataloader, domain_names) triples; the first is
+    the reference (source validation) for the cross-split comparison.
+    """
+    print('[contrib] delta_m = CE(m zeroed) - CE(both), positive = m helps',
           flush=True)
-    head = f'{"scope":13s} {"group":22s} {"n":>4s} {"CE_both":>7s} {"acc":>6s}'
-    for m in order:
-        head += f' | delta_{m} [95% CI]'.rjust(26)
-    print(head, flush=True)
-    for row in rows:
-        line = (f'{row["scope"]:13s} {row["group"]:22s} {row["n"]:4d} '
-                f'{row["ce_both"]:7.4f} {row["acc_both"]:6.3f}')
-        for m in order:
-            line += (f' | {fmt(row[f"delta_{m}"])} '
-                     f'[{fmt(row[f"delta_{m}_lo"])},{fmt(row[f"delta_{m}_hi"])}]').rjust(26)
-        print(line, flush=True)
+    datasets, rows = [], []
+    for split_name, loader, domain_names in splits:
+        data = collect_contrib_samples(args, loader, models, mm_cls,
+                                       split_name, domain_names)
+        datasets.append(data)
+        rows.extend(summarize_contrib(args, data, bootstrap, min_group))
 
+    order = datasets[0]['order']
+    fmt = lambda v: '   nan' if v != v else f'{v:+.4f}'
+    for data in datasets:
+        print(f'[contrib] {data["split"]} (n={len(data["labels"])})', flush=True)
+        head = f'  {"scope":13s} {"group":22s} {"n":>4s} {"CE_both":>7s} {"acc":>6s}'
+        for m in order:
+            head += f' | delta_{m} [95% CI]'.rjust(26)
+        print(head, flush=True)
+        for row in rows:
+            if row['split'] != data['split']:
+                continue
+            line = (f'  {row["scope"]:13s} {row["group"]:22s} {row["n"]:4d} '
+                    f'{row["ce_both"]:7.4f} {row["acc_both"]:6.3f}')
+            for m in order:
+                line += (f' | {fmt(row[f"delta_{m}"])} '
+                         f'[{fmt(row[f"delta_{m}_lo"])},{fmt(row[f"delta_{m}_hi"])}]'
+                         ).rjust(26)
+            print(line, flush=True)
+
+    print('[contrib] complementarity: samples each single-modality view gets right '
+          'and the other gets wrong', flush=True)
+    for data in datasets:
+        for c in complementarity(data):
+            n = max(c['n'], 1)
+            print(f'  {data["split"]:18s} {c["a"]}/{c["b"]}  n={c["n"]:5d}  '
+                  f'both right {c["both_right"]:5d} ({100 * c["both_right"] / n:5.1f}%)  '
+                  f'only {c["a"]} {c["only_a"]:4d} ({100 * c["only_a"] / n:5.1f}%)  '
+                  f'only {c["b"]} {c["only_b"]:4d} ({100 * c["only_b"] / n:5.1f}%)  '
+                  f'both wrong {c["neither"]:5d} ({100 * c["neither"] / n:5.1f}%)  '
+                  f'union {c["union_right"]:5d} ({100 * c["union_right"] / n:5.1f}%)',
+                  flush=True)
+
+    # ---- does the usefulness distribution actually move with the domain? ----
+    compare = []
+    if len(datasets) > 1:
+        compare = compare_splits(args, datasets, bootstrap, min_group)
+        print('[contrib] cross-split comparison of the per-sample delta_m '
+              '(class-matched): diff = mean(other) - mean(reference), '
+              'share<0 = fraction where removing m helps', flush=True)
+        head = (f'  {"ref -> cmp":34s} {"scope":8s} {"group":9s} {"m":2s} '
+                f'{"n":>9s} {"mean_ref":>9s} {"mean_cmp":>9s} {"diff [95% CI]":>26s} '
+                f'{"share<0":>13s} {"KS":>6s} {"W1":>6s}')
+        print(head, flush=True)
+        last_key = None
+        for row in compare:
+            key = (row['ref_split'], row['cmp_split'])
+            if key != last_key:
+                print(f'  {row["ref_split"] + " -> " + row["cmp_split"]:34s}',
+                      flush=True)
+                last_key = key
+            ci = (f'{fmt(row["diff"])} [{fmt(row["diff_lo"])},{fmt(row["diff_hi"])}]'
+                  if row['diff_lo'] == row['diff_lo'] else f'{fmt(row["diff"])} [nan,nan]')
+            verdict = ''
+            if row['diff_lo'] == row['diff_lo']:
+                verdict = ' *' if (row['diff_lo'] > 0 or row['diff_hi'] < 0) else ''
+            print(f'  {"":34s} {row["scope"]:8s} {row["group"]:9s} '
+                  f'{row["modality"]:2s} {row["n_ref"]:4d}/{row["n_cmp"]:<4d} '
+                  f'{row["mean_ref"]:+9.4f} {row["mean_cmp"]:+9.4f} {ci:>26s} '
+                  f'{100 * row["share_neg_ref"]:5.1f}%/{100 * row["share_neg_cmp"]:5.1f}%'
+                  f' {row["ks"]:6.3f} {row["w1"]:6.3f}{verdict}', flush=True)
+        n_sig = sum(1 for r in compare
+                    if r['diff_lo'] == r['diff_lo']
+                    and (r['diff_lo'] > 0 or r['diff_hi'] < 0))
+        print(f'  (* = the 95% CI of the difference excludes 0; {n_sig} of '
+              f'{len(compare)} cells)', flush=True)
+
+    if samples_path:
+        dump_contrib_samples(samples_path, datasets)
+        print(f'[contrib] wrote {samples_path}', flush=True)
+    if compare_path and compare:
+        cols = ['ref_split', 'cmp_split', 'scope', 'group', 'modality', 'n_ref', 'n_cmp',
+                'mean_ref', 'mean_cmp', 'diff', 'diff_lo', 'diff_hi', 'median_ref',
+                'median_cmp', 'share_neg_ref', 'share_neg_cmp', 'share_neg_diff',
+                'ks', 'w1', 'acc_both_ref', 'acc_both_cmp']
+        with open(compare_path, 'w') as handle:
+            handle.write(','.join(cols) + '\n')
+            for row in compare:
+                handle.write(','.join(
+                    str(row[c]) if c in ('ref_split', 'cmp_split', 'scope', 'group',
+                                         'modality', 'n_ref', 'n_cmp')
+                    else f'{row[c]:.6f}' for c in cols) + '\n')
+        print(f'[contrib] wrote {compare_path}', flush=True)
     if out_path:
-        cols = (['scope', 'group', 'n', 'ce_both', 'acc_both']
+        cols = (['split', 'scope', 'group', 'n', 'ce_both', 'acc_both']
                 + [c for m in order for c in
                    (f'ce_no_{m}', f'delta_{m}', f'delta_{m}_lo', f'delta_{m}_hi',
                     f'acc_no_{m}')])
@@ -736,10 +954,10 @@ def modality_contribution(args, dataloader, models, mm_cls, bootstrap=2000,
             handle.write(','.join(cols) + '\n')
             for row in rows:
                 handle.write(','.join(
-                    str(row[c]) if c in ('scope', 'group', 'n') else f'{row[c]:.6f}'
-                    for c in cols) + '\n')
+                    str(row[c]) if c in ('split', 'scope', 'group', 'n')
+                    else f'{row[c]:.6f}' for c in cols) + '\n')
         print(f'[contrib] wrote {out_path}', flush=True)
-    return rows
+    return rows, datasets, compare
 
 
 def supcon_loss(z, labels, temperature):
@@ -1036,10 +1254,16 @@ if __name__ == '__main__':
     # Post-hoc modality-contribution analysis on the best checkpoint
     parser.add_argument('--contrib_analysis', action='store_true',
         help='after the final test, measure each modality\'s contribution to the '
-             'fusion loss on the held-out source validation split: per-sample CE with '
-             'both modalities and with each one zeroed, delta_m = CE(m zeroed) - '
-             'CE(both), grouped by source domain, class and (domain, class) with '
-             'bootstrap CIs. Writes <log>_contrib.csv')
+             'fusion loss: per-sample CE with both modalities and with each one '
+             'zeroed, delta_m = CE(m zeroed) - CE(both), on the held-out source '
+             'validation split AND on every target loader, grouped by source domain, '
+             'class and (domain, class) with bootstrap CIs. Also reports '
+             'complementarity (samples only one single-modality view gets right) and '
+             'writes <log>_contrib.csv plus the per-sample '
+             '<log>_contrib_samples.csv. Additionally compares the source-validation '
+             'delta distributions against each target class-by-class, writing '
+             '<log>_contrib_compare.csv: that comparison is the test of whether the '
+             'domain shift actually changes which modality is useful')
     parser.add_argument('--contrib_bootstrap', type=int, default=2000,
         help='bootstrap resamples for the contribution CIs (0 = no CI)')
     parser.add_argument('--contrib_min_group', type=int, default=10,
@@ -1499,23 +1723,46 @@ if __name__ == '__main__':
         # ---- post-hoc modality contribution on the same (best) checkpoint ----
         if args.contrib_analysis:
             contrib_path = log_path.replace('.csv', '_contrib.csv')
+            samples_path = log_path.replace('.csv', '_contrib_samples.csv')
+            compare_path = log_path.replace('.csv', '_contrib_compare.csv')
             print(f'[contrib] best checkpoint: epoch {BestEpoch}, '
                   f'val acc {BestValAcc:.4f}', flush=True)
-            rows = modality_contribution(
-                args, validate_dataloader,
+            contrib_splits = [('source_val', validate_dataloader,
+                               {i: n for i, n in enumerate(args.source_domain)})]
+            for target_name, loader in target_loaders.items():
+                contrib_splits.append((f'target:{target_name}', loader, {0: target_name}))
+            rows, datasets, compare = contribution_pass(
+                args, contrib_splits,
                 (model_video_ema, model_flow_ema, model_audio_ema), mm_cls_ema,
                 bootstrap=args.contrib_bootstrap,
                 min_group=args.contrib_min_group,
-                out_path=contrib_path)
-            overall = next((r for r in rows if r['scope'] == 'overall'), None)
-            if overall is not None:
-                f.write('contrib, {}, ce_both {:.5f}, '.format(
-                    overall['n'], overall['ce_both']))
-                for m in fusion_order_for(args):
-                    f.write('delta_{} {:.5f} [{:.5f},{:.5f}], '.format(
-                        m, overall[f'delta_{m}'], overall[f'delta_{m}_lo'],
-                        overall[f'delta_{m}_hi']))
-                f.write('\n')
+                out_path=contrib_path, samples_path=samples_path,
+                compare_path=compare_path)
+            for data in datasets:
+                overall = next((r for r in rows if r['split'] == data['split']
+                                and r['scope'] == 'overall'), None)
+                if overall is not None:
+                    f.write('contrib {}, {}, ce_both {:.5f}, '.format(
+                        data['split'], overall['n'], overall['ce_both']))
+                    for m in fusion_order_for(args):
+                        f.write('delta_{} {:.5f} [{:.5f},{:.5f}], '.format(
+                            m, overall[f'delta_{m}'], overall[f'delta_{m}_lo'],
+                            overall[f'delta_{m}_hi']))
+                    f.write('\n')
+                for comp in complementarity(data):
+                    f.write('contrib_comp {}, {}/{}, {}, {}, {}, {}, {}\n'.format(
+                        data['split'], comp['a'], comp['b'], comp['n'],
+                        comp['both_right'], comp['only_a'], comp['only_b'],
+                        comp['neither']))
+                for row in compare:
+                    if row['scope'] != 'overall' or row['cmp_split'] != data['split']:
+                        continue
+                    f.write('contrib_shift {}->{}, {}, diff {:.5f} [{:.5f},{:.5f}], '
+                            'share<0 {:.4f}->{:.4f}, ks {:.4f}, w1 {:.4f}\n'.format(
+                                row['ref_split'], row['cmp_split'], row['modality'],
+                                row['diff'], row['diff_lo'], row['diff_hi'],
+                                row['share_neg_ref'], row['share_neg_cmp'],
+                                row['ks'], row['w1']))
                 f.flush()
 
         print('Checkpoint kept at', model_path, flush=True)
