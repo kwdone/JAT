@@ -621,16 +621,125 @@ def modality_embeddings(args, clip, flow, spectrogram,
 
 
 def fusion_ce_variants(args, emb, labels, mm_cls):
-    """Per-sample fusion CE: with everything, and with each modality zeroed."""
+    """Per-sample CE, prediction and confidence signals for every condition."""
     order = fusion_order_for(args)
     out = {}
     for removed in [None] + order:
         feats = {k: (torch.zeros_like(v) if k == removed else v) for k, v in emb.items()}
         logits = mm_cls(build_eval_feature(args, feats))
-        out[None if removed is None else removed] = (
+        key = None if removed is None else removed
+        out[key] = (
             F.cross_entropy(logits, labels, reduction='none').detach().cpu(),
-            logits.argmax(1).detach().cpu())
+            logits.argmax(1).detach().cpu(),
+            {name: value.detach().cpu()
+             for name, value in prediction_signals(logits).items()})
     return out
+
+
+SIGNALS = ('maxp', 'entropy', 'margin', 'energy')
+# Every signal is oriented so that a HIGHER value means MORE confident, which is what
+# makes the AUC numbers comparable across them: entropy and energy flip sign.
+SIGNAL_ORIENTATION = {'maxp': 1.0, 'entropy': -1.0, 'margin': 1.0, 'energy': -1.0}
+
+
+def prediction_signals(logits):
+    """Confidence signals of one prediction: max prob, entropy, margin, energy.
+
+    The three probability-based ones are sensitive to the tail in different degrees;
+    energy uses the logit scale, so it is not a monotone function of them and can rank
+    samples differently.
+    """
+    logp = F.log_softmax(logits, dim=1)
+    prob = logp.exp()
+    top2 = prob.topk(2, dim=1).values
+    return {
+        'maxp': top2[:, 0],
+        'entropy': -(prob * logp).sum(dim=1),
+        'margin': top2[:, 0] - top2[:, 1],
+        'energy': -torch.logsumexp(logits, dim=1),
+    }
+
+
+def _auc(score, positive):
+    """Rank AUC of `score` for ranking the `positive` samples highest, ties averaged.
+
+    Returns nan when one class is absent. No scipy: average ranks are computed
+    directly, so heavy ties (common for energy, and for identical logits) are handled
+    instead of broken by an unstable sort.
+    """
+    positive = np.asarray(positive, dtype=bool)
+    score = np.asarray(score, dtype=np.float64)
+    n_pos, n_neg = int(positive.sum()), int((~positive).sum())
+    if n_pos == 0 or n_neg == 0:
+        return float('nan')
+    order = np.argsort(score, kind='mergesort')
+    ordered = score[order]
+    ranks = np.empty(len(score), dtype=np.float64)
+    start = 0
+    while start < len(ordered):
+        stop = start
+        while stop + 1 < len(ordered) and ordered[stop + 1] == ordered[start]:
+            stop += 1
+        ranks[order[start:stop + 1]] = 0.5 * (start + stop) + 1.0
+        start = stop + 1
+    return float((ranks[positive].sum() - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
+
+
+def condition_name(key):
+    return 'both' if key is None else f'no_{key}'
+
+
+def disagreement_columns(data):
+    """Pairs of conditions whose argmax differs, e.g. the two single-modality views."""
+    keys = [None] + list(data['order'])
+    out = {}
+    for i in range(len(keys)):
+        for j in range(i + 1, len(keys)):
+            out[f'disagree_{condition_name(keys[i])}_{condition_name(keys[j])}'] = (
+                data['pred'][keys[i]] != data['pred'][keys[j]])
+    return out
+
+
+def signal_quality(data):
+    """AUC of each signal for ranking this model's own errors, per condition."""
+    rows = []
+    for key in [None] + list(data['order']):
+        error = ~data['correct'][key]
+        row = {'split': data['split'], 'kind': 'error',
+               'target': condition_name(key), 'n': int(len(error)),
+               'n_error': int(error.sum())}
+        for signal in SIGNALS:
+            row[signal] = _auc(SIGNAL_ORIENTATION[signal] * data['signals'][key][signal],
+                               error)
+        rows.append(row)
+    return rows
+
+
+def view_selection_signal(data):
+    """Can a signal pick the correct view where the two views disagree?
+
+    On samples where exactly one single-modality view is right, the score is
+    conf(a-only) - conf(b-only) and the positive class is 'the a-only view is
+    correct'. AUC 0.5 means the confidence difference says nothing about which view
+    to trust -- the quantity needed to weight modalities at test time.
+    """
+    order = data['order']
+    rows = []
+    for i in range(len(order)):
+        for j in range(i + 1, len(order)):
+            a, b = order[i], order[j]
+            # condition key m == 'modality m zeroed', so the a-only view is key b
+            a_only_right = data['correct'][b]
+            b_only_right = data['correct'][a]
+            mask = a_only_right != b_only_right
+            row = {'split': data['split'], 'kind': 'select', 'target': f'{a}/{b}',
+                   'n': int(mask.sum()), 'n_error': int(a_only_right[mask].sum())}
+            for signal in SIGNALS:
+                score = SIGNAL_ORIENTATION[signal] * (data['signals'][b][signal]
+                                                      - data['signals'][a][signal])
+                row[signal] = _auc(score[mask], a_only_right[mask])
+            rows.append(row)
+    return rows
 
 
 def _boot_ci(values, rng, iters):
@@ -652,9 +761,11 @@ def collect_contrib_samples(args, dataloader, models, mm_cls, split_name, domain
     """
     model_video, model_flow, model_audio = models
     order = fusion_order_for(args)
-    ce, correct = {None: []}, {None: []}
+    ce, correct, pred, signals = {None: []}, {None: []}, {None: []}, {None: {}}
     for m in order:
-        ce[m], correct[m] = [], []
+        ce[m], correct[m], pred[m] = [], [], []
+        signals[m] = {name: [] for name in SIGNALS}
+    signals[None] = {name: [] for name in SIGNALS}
     labels_all, dom_all = [], []
     for (clip, flow, spectrogram, labels, domain_labels) in dataloader:
         if args.use_video:
@@ -667,9 +778,12 @@ def collect_contrib_samples(args, dataloader, models, mm_cls, split_name, domain
             emb = modality_embeddings(args, clip, flow, spectrogram,
                                       model_video, model_flow, model_audio)
             variants = fusion_ce_variants(args, emb, labels.cuda(), mm_cls)
-        for key, (ce_k, pred_k) in variants.items():
+        for key, (ce_k, pred_k, sig_k) in variants.items():
             ce[key].append(ce_k)
+            pred[key].append(pred_k)
             correct[key].append((pred_k == labels))
+            for name in SIGNALS:
+                signals[key][name].append(sig_k[name])
         labels_all.append(labels.clone())
         dom_all.append(domain_labels.clone())
     return {
@@ -677,6 +791,9 @@ def collect_contrib_samples(args, dataloader, models, mm_cls, split_name, domain
         'order': order,
         'domain_names': domain_names,
         'ce': {k: torch.cat(v).numpy().astype(np.float64) for k, v in ce.items()},
+        'pred': {k: torch.cat(v).numpy().astype(int) for k, v in pred.items()},
+        'signals': {k: {name: torch.cat(v).numpy().astype(np.float64)
+                        for name, v in d.items()} for k, d in signals.items()},
         'correct': {k: torch.cat(v).numpy().astype(bool) for k, v in correct.items()},
         'labels': torch.cat(labels_all).numpy().astype(int),
         'domains': torch.cat(dom_all).numpy().astype(int),
@@ -827,28 +944,44 @@ def compare_splits(args, datasets, bootstrap, min_group):
 
 
 def dump_contrib_samples(path, datasets):
-    """One row per sample and condition, so paired tests need no retraining."""
+    """One row per sample and condition, so paired tests need no retraining.
+
+    Per condition (`both`, then one per zeroed modality) the file carries the CE, the
+    prediction, its correctness and the four confidence signals; the disagreement
+    columns say whether two conditions predict different classes.
+    """
     order = datasets[0]['order']
-    cols = ['split', 'row', 'label', 'domain', 'ce_both']
-    cols += [f'ce_no_{m}' for m in order]
-    cols += ['correct_both'] + [f'correct_no_{m}' for m in order]
+    keys = [None] + list(order)
+    cols = ['split', 'row', 'label', 'domain', 'ce_both', 'pred_both', 'correct_both']
+    cols += [f'{signal}_both' for signal in SIGNALS]
+    for m in order:
+        cols += [f'ce_no_{m}', f'pred_no_{m}', f'correct_no_{m}']
+        cols += [f'{signal}_no_{m}' for signal in SIGNALS]
     cols += [f'delta_{m}' for m in order]
+    cols += sorted(disagreement_columns(datasets[0]))
     with open(path, 'w') as handle:
         handle.write(','.join(cols) + '\n')
         for data in datasets:
+            disagree = disagreement_columns(data)
             n = len(data['labels'])
             for i in range(n):
                 row = [data['split'], str(i), str(data['labels'][i]),
-                       str(data['domains'][i]), f"{data['ce'][None][i]:.6f}"]
-                row += [f"{data['ce'][m][i]:.6f}" for m in order]
-                row += [str(int(data['correct'][None][i]))]
-                row += [str(int(data['correct'][m][i])) for m in order]
+                       str(data['domains'][i]),
+                       f"{data['ce'][None][i]:.6f}", str(data['pred'][None][i]),
+                       str(int(data['correct'][None][i]))]
+                row += [f"{data['signals'][None][s][i]:.6f}" for s in SIGNALS]
+                for m in order:
+                    row += [f"{data['ce'][m][i]:.6f}", str(data['pred'][m][i]),
+                            str(int(data['correct'][m][i]))]
+                    row += [f"{data['signals'][m][s][i]:.6f}" for s in SIGNALS]
                 row += [f"{data['ce'][m][i] - data['ce'][None][i]:.6f}" for m in order]
+                row += [str(int(disagree[c][i])) for c in sorted(disagree)]
                 handle.write(','.join(row) + '\n')
 
 
 def contribution_pass(args, splits, models, mm_cls, bootstrap=2000, min_group=10,
-                      out_path=None, samples_path=None, compare_path=None):
+                      out_path=None, samples_path=None, compare_path=None,
+                      signals_path=None):
     """Run the three conditions on every split, then summarise, dump and report.
 
     splits: list of (split_name, dataloader, domain_names) triples; the first is
@@ -929,6 +1062,26 @@ def contribution_pass(args, splits, models, mm_cls, bootstrap=2000, min_group=10
         print(f'  (* = the 95% CI of the difference excludes 0; {n_sig} of '
               f'{len(compare)} cells)', flush=True)
 
+    # ---- which signal is worth using to weight the views? ----------------
+    sig_rows = []
+    for data in datasets:
+        sig_rows.extend(signal_quality(data))
+        sig_rows.extend(view_selection_signal(data))
+    if sig_rows:
+        print('[contrib] signals: AUC, oriented so that >0.5 means informative '
+              '(0.5 = useless, nan = one class absent)', flush=True)
+        print(f'  {"split":18s} {"kind":7s} {"target":7s} {"n":>5s} {"n_err":>6s} '
+              + ' '.join(f'{s:>8s}' for s in SIGNALS), flush=True)
+        for row in sig_rows:
+            print(f'  {row["split"]:18s} {row["kind"]:7s} {row["target"]:7s} '
+                  f'{row["n"]:5d} {row["n_error"]:6d} '
+                  + ' '.join(f'{row[s]:8.3f}' if row[s] == row[s] else '     nan'
+                             for s in SIGNALS), flush=True)
+        print('  kind=error: does the signal rank this model\'s own errors '
+              '(per condition; "both" is the fused confidence)', flush=True)
+        print('  kind=select: on samples where the two views disagree, does '
+              'conf(a-only)-conf(b-only) pick the correct view', flush=True)
+
     if samples_path:
         dump_contrib_samples(samples_path, datasets)
         print(f'[contrib] wrote {samples_path}', flush=True)
@@ -957,7 +1110,16 @@ def contribution_pass(args, splits, models, mm_cls, bootstrap=2000, min_group=10
                     str(row[c]) if c in ('split', 'scope', 'group', 'n')
                     else f'{row[c]:.6f}' for c in cols) + '\n')
         print(f'[contrib] wrote {out_path}', flush=True)
-    return rows, datasets, compare
+    if signals_path and sig_rows:
+        cols = ['split', 'kind', 'target', 'n', 'n_error'] + list(SIGNALS)
+        with open(signals_path, 'w') as handle:
+            handle.write(','.join(cols) + '\n')
+            for row in sig_rows:
+                handle.write(','.join(
+                    str(row[c]) if c in ('split', 'kind', 'target', 'n', 'n_error')
+                    else f'{row[c]:.6f}' for c in cols) + '\n')
+        print(f'[contrib] wrote {signals_path}', flush=True)
+    return rows, datasets, compare, sig_rows
 
 
 def supcon_loss(z, labels, temperature):
@@ -1725,19 +1887,20 @@ if __name__ == '__main__':
             contrib_path = log_path.replace('.csv', '_contrib.csv')
             samples_path = log_path.replace('.csv', '_contrib_samples.csv')
             compare_path = log_path.replace('.csv', '_contrib_compare.csv')
+            signals_path = log_path.replace('.csv', '_contrib_signals.csv')
             print(f'[contrib] best checkpoint: epoch {BestEpoch}, '
                   f'val acc {BestValAcc:.4f}', flush=True)
             contrib_splits = [('source_val', validate_dataloader,
                                {i: n for i, n in enumerate(args.source_domain)})]
             for target_name, loader in target_loaders.items():
                 contrib_splits.append((f'target:{target_name}', loader, {0: target_name}))
-            rows, datasets, compare = contribution_pass(
+            rows, datasets, compare, sig_rows = contribution_pass(
                 args, contrib_splits,
                 (model_video_ema, model_flow_ema, model_audio_ema), mm_cls_ema,
                 bootstrap=args.contrib_bootstrap,
                 min_group=args.contrib_min_group,
                 out_path=contrib_path, samples_path=samples_path,
-                compare_path=compare_path)
+                compare_path=compare_path, signals_path=signals_path)
             for data in datasets:
                 overall = next((r for r in rows if r['split'] == data['split']
                                 and r['scope'] == 'overall'), None)
@@ -1763,6 +1926,14 @@ if __name__ == '__main__':
                                 row['diff'], row['diff_lo'], row['diff_hi'],
                                 row['share_neg_ref'], row['share_neg_cmp'],
                                 row['ks'], row['w1']))
+                for row in sig_rows:
+                    if row['split'] != data['split']:
+                        continue
+                    f.write('contrib_signal {}, {}, {}, n {}, n_err {}, '.format(
+                        row['split'], row['kind'], row['target'], row['n'],
+                        row['n_error']))
+                    f.write(', '.join('{} {:.4f}'.format(s, row[s]) for s in SIGNALS))
+                    f.write('\n')
                 f.flush()
 
         print('Checkpoint kept at', model_path, flush=True)
