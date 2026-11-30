@@ -130,9 +130,118 @@ class StatAcc:
         return self.keys, x.mean(0).tolist(), x.std(0).tolist()
 
 
+def flatten_grads(grads):
+    """Concatenate a tuple of (possibly None) gradient tensors into one flat vector."""
+    parts = [g.reshape(-1) for g in grads if g is not None]
+    if not parts:
+        return None
+    return torch.cat(parts)
+
+
+def grad_conflict_stats(args, loss_cls, adv_terms, path_params, encoder_params,
+                        modality_order):
+    """Cosine between the classification and each adversarial gradient, per modality.
+
+    --log_grad_cos. This is a HEAD-LEVEL measurement, because in this script it is
+    the head that trains: train_one_step computes get_feature (the backbone, which
+    holds layer4) under no_grad and detaches it, so the encoder receives no gradient
+    from any loss. enc_grad_<m> reports the fraction of layer4 tensors that got any
+    gradient, so that stays visible instead of being silently misread.
+
+    Per modality and per adversarial term (modal / local / global):
+      cos_<m>            task gradient vs the SUM of the adversarial terms
+      cos_<term>_<m>     task gradient vs that single term
+      gnorm_cls_<m>      ||g_task|| over the shared coordinates
+      gnorm_<term>_<m>   ||g_term|| over the shared coordinates
+      enc_grad_<m>       fraction of layer4 tensors with any gradient (0 = frozen)
+
+    The cosine is taken over the coordinates where BOTH gradients are non-zero: the
+    unimodal classifier v_cls, for instance, receives no adversarial gradient, and
+    including its coordinates would only inflate ||g_task|| and bias the cosine
+    toward 0. So the number reported is "over the parameters the two objectives
+    actually share", which is where a conflict can exist at all.
+
+    A negative value means the two objectives want opposite updates: GMP's conflict.
+    Uses torch.autograd.grad (retain_graph) rather than pooling .grad, so the step
+    that follows is identical to a run without this flag.
+    """
+    device = loss_cls.device if isinstance(loss_cls, torch.Tensor) else torch.device('cpu')
+    zero = lambda: torch.zeros((), device=device)
+    stats = {}
+
+    def cosine(a, b):
+        denom = (a.norm() * b.norm()).clamp_min(1e-12)
+        return a.dot(b) / denom
+
+    for m in modality_order:
+        path = [p for p in path_params.get(m, []) if p.requires_grad]
+        enc = [p for p in encoder_params.get(m, []) if p.requires_grad]
+
+        g_cls = None
+        if path:
+            g_cls = flatten_grads(torch.autograd.grad(
+                loss_cls, path, retain_graph=True, allow_unused=True))
+
+        g_terms = {}
+        for term, tensor in adv_terms.items():
+            if not path:
+                continue
+            g_terms[term] = flatten_grads(torch.autograd.grad(
+                tensor, path, retain_graph=True, allow_unused=True))
+
+        total = None
+        for g in g_terms.values():
+            if g is None:
+                continue
+            total = g if total is None else total + g
+
+        # ONE mask per modality: the coordinates the classifier and the adversary
+        # actually contend over. Using the same mask for every term keeps the
+        # per-term cosines comparable to each other, which is the point of the
+        # table; a per-term mask would put each term on its own coordinate set.
+        if g_cls is None or total is None:
+            shared = None
+        else:
+            shared = (g_cls != 0) & (total != 0)
+            if not bool(shared.any()):
+                shared = None
+
+        if shared is None:
+            stats[f'cos_{m}'] = zero()
+            stats[f'gnorm_cls_{m}'] = zero()
+            stats[f'gnorm_adv_{m}'] = zero()
+            for term in g_terms:
+                stats[f'cos_{term}_{m}'] = zero()
+                stats[f'gnorm_{term}_{m}'] = zero()
+        else:
+            cls_shared = g_cls[shared]
+            stats[f'cos_{m}'] = cosine(cls_shared, total[shared]).detach()
+            stats[f'gnorm_cls_{m}'] = cls_shared.norm().detach()
+            stats[f'gnorm_adv_{m}'] = total[shared].norm().detach()
+            for term, g in g_terms.items():
+                if g is None:
+                    stats[f'cos_{term}_{m}'] = zero()
+                    stats[f'gnorm_{term}_{m}'] = zero()
+                else:
+                    term_shared = g[shared]
+                    stats[f'cos_{term}_{m}'] = cosine(cls_shared, term_shared).detach()
+                    stats[f'gnorm_{term}_{m}'] = term_shared.norm().detach()
+
+        if enc:
+            e_cls = torch.autograd.grad(loss_cls, enc, retain_graph=True,
+                                        allow_unused=True)
+            got = sum(1 for a in e_cls if a is not None and bool((a != 0).any()))
+            stats[f'enc_grad_{m}'] = torch.as_tensor(
+                got / max(len(enc), 1), device=device, dtype=torch.float)
+        else:
+            stats[f'enc_grad_{m}'] = zero()
+    return stats
+
+
 def train_one_step(clip, flow, spectrogram, labels, domain_labels, args,
                    model_video, model_flow, model_audio, mm_cls, criterion, optim,
-                   sim_proj=None, sim_translators=None, progress=None):
+                   sim_proj=None, sim_translators=None, progress=None,
+                   encoder_params=None, path_params=None):
     labels = labels.cuda()
     domain_labels = domain_labels.cuda()
     if args.use_video:
@@ -276,19 +385,29 @@ def train_one_step(clip, flow, spectrogram, labels, domain_labels, args,
         modality_weights[idx] * unimodal_losses[name]
         for idx, name in enumerate(modality_order))
 
-    loss = fusion_loss + args.cls_loss * weighted_unimodal_loss
-    if args.use_modal_adv:
-        loss = loss + args.modal_adv_loss * modal_adv_loss
-    if args.num_domains > 1:
-        loss = loss + args.domain_adv_loss_local * local_domain_loss
-        loss = loss + args.domain_adv_loss_global * global_domain_loss
+    # Split the objective so that --log_grad_cos can isolate the two gradients.
+    # loss_cls is the task side (fusion + weighted unimodal + any SimMMDG
+    # regularisers); adv_terms holds every adversarial term under its own name, so
+    # the conflict study can say WHICH adversary fights the classifier.
+    loss_cls = fusion_loss + args.cls_loss * weighted_unimodal_loss
+    adv_terms = {}
+    if args.use_modal_adv and args.modal_adv_loss > 0:
+        adv_terms['modal'] = args.modal_adv_loss * modal_adv_loss
+    if args.num_domains > 1 and args.domain_adv_loss_local > 0:
+        adv_terms['local'] = args.domain_adv_loss_local * local_domain_loss
+    if args.num_domains > 1 and args.domain_adv_loss_global > 0:
+        adv_terms['global'] = args.domain_adv_loss_global * global_domain_loss
+    loss_adv = labels.new_tensor(0.0, dtype=torch.float)
+    for term in adv_terms.values():
+        loss_adv = loss_adv + term
 
     sim_stats = {}
     if args.use_simmmdg:
         sim_loss, sim_stats = simmmdg_terms(args, specifics, shareds, fusion_order,
                                             labels, sim_proj, sim_translators)
         if sim_loss is not None:
-            loss = loss + sim_loss
+            loss_cls = loss_cls + sim_loss
+    loss = loss_cls + loss_adv
 
     if args.check_leak:
         check_gradient_leak(
@@ -299,6 +418,14 @@ def train_one_step(clip, flow, spectrogram, labels, domain_labels, args,
             optim)
 
     optim.zero_grad()
+    conflict_stats = {}
+    if args.log_grad_cos:
+        # Measured with autograd.grad(..., retain_graph) so the graph below is
+        # untouched and the step is identical to a run without this flag.
+        if isinstance(loss_adv, torch.Tensor) and loss_adv.requires_grad and adv_terms:
+            conflict_stats = grad_conflict_stats(
+                args, loss_cls, adv_terms, path_params or {}, encoder_params or {},
+                modality_order)
     loss.backward()
     optim.step()
 
@@ -317,16 +444,54 @@ def train_one_step(clip, flow, spectrogram, labels, domain_labels, args,
         stats['L_dom_local'] = local_domain_loss.detach()   # already averaged over modalities
         stats['L_dom_global'] = global_domain_loss.detach()
         stats['domacc_global'] = global_acc
+        # A discriminator accuracy means nothing without the prior it has to beat:
+        # with an imbalanced batch, predicting the majority domain always scores high.
+        counts = torch.bincount(domain_labels, minlength=args.num_domains).float()
+        majority = (counts.max() / counts.sum()).detach()
+        stats['dom_majority'] = majority
+        stats['dom_excess_global'] = global_acc - majority
+        for i, name in enumerate(modality_order):
+            stats[f'dom_excess_{name}'] = dom_acc[i] - majority
         if len(adv_losses) > 1:
             for role, adv_l, adv_a in zip(ADV_ROLES[len(adv_losses)], adv_losses, adv_accs):
                 stats[f'L_dom_adv_{role}'] = adv_l.detach()
                 stats[f'domacc_adv_{role}'] = adv_a
+    if args.log_grad_cos:
+        # Always emitted, so the stats rows keep the same key set when the
+        # adversarial branch is off and no adversarial gradient exists.
+        for name in modality_order:
+            keys = [f'cos_{name}', f'gnorm_cls_{name}', f'gnorm_adv_{name}',
+                    f'enc_grad_{name}']
+            for term in ('modal', 'local', 'global'):
+                keys += [f'cos_{term}_{name}', f'gnorm_{term}_{name}']
+            for key in keys:
+                stats[key] = conflict_stats.get(
+                    key, torch.zeros((), device=labels.device))
     if args.use_simmmdg:
         stats.update(sim_stats)
         stats['sim_lam'] = torch.as_tensor(float(lam), device=labels.device, dtype=torch.float)
     return mm_pred, loss, stats
 
-def validate_one_step(clip, flow, spectrogram, labels, args, model_video, model_flow, model_audio, mm_cls, model_video_ema, model_flow_ema, model_audio_ema, mm_cls_ema, criterion):
+def unimodal_predictions(args, embeddings, uni_heads):
+    """Logits of the per-modality classifiers (v_cls / f_cls / a_cls).
+
+    These heads are trained on one modality's embedding alone, so their accuracy is
+    the "head trained on this modality only" number. Compare it with the fused head's
+    accuracy when the other modality is zeroed: if the unimodal head is much better,
+    fusion is suppressing that modality; if it is about equal, the modality itself is
+    weak and re-balancing has little to recover.
+    """
+    if not uni_heads:
+        return {}
+    out = {}
+    with torch.no_grad():
+        for name, head in uni_heads.items():
+            if head is not None and name in embeddings:
+                out[name] = head(embeddings[name])
+    return out
+
+
+def validate_one_step(clip, flow, spectrogram, labels, args, model_video, model_flow, model_audio, mm_cls, model_video_ema, model_flow_ema, model_audio_ema, mm_cls_ema, criterion, uni_heads=None):
     labels = labels.cuda()
     if args.use_video:
         clip = clip['imgs'].cuda().squeeze(1)
@@ -365,11 +530,12 @@ def validate_one_step(clip, flow, spectrogram, labels, args, model_video, model_
 
         predict = mm_cls(feat)
         loss = criterion(predict, labels)
+        uni = unimodal_predictions(args, embeddings, uni_heads)
 
     if not args.use_ema:
         # --no_ema: there is no second set of weights, so the EMA prediction is the
         # student prediction. Returning it keeps the caller (and the log columns) unchanged.
-        return predict, loss, predict, loss
+        return predict, loss, predict, loss, uni
 
     with torch.no_grad():
         if args.use_video:
@@ -401,10 +567,13 @@ def validate_one_step(clip, flow, spectrogram, labels, args, model_video, model_
 
         predict_ema = mm_cls_ema(feat)
         loss_ema = criterion(predict_ema, labels)
+        # evaluate the unimodal heads on the same features the fused EMA head sees,
+        # so acc_uni_<m> is comparable with acc_ema
+        uni = unimodal_predictions(args, embeddings, uni_heads)
 
-    return predict, loss, predict_ema, loss_ema
+    return predict, loss, predict_ema, loss_ema, uni
 
-def test_one_step(clip, flow, spectrogram, labels, args, model_video_ema, model_flow_ema, model_audio_ema, mm_cls_ema, criterion):
+def test_one_step(clip, flow, spectrogram, labels, args, model_video_ema, model_flow_ema, model_audio_ema, mm_cls_ema, criterion, uni_heads=None):
     labels = labels.cuda()
     if args.use_video:
         clip = clip['imgs'].cuda().squeeze(1)
@@ -443,8 +612,9 @@ def test_one_step(clip, flow, spectrogram, labels, args, model_video_ema, model_
 
         predict_ema = mm_cls_ema(feat)
         loss_ema = criterion(predict_ema, labels)
+        uni = unimodal_predictions(args, embeddings, uni_heads)
 
-    return predict_ema, loss_ema
+    return predict_ema, loss_ema, uni
 
 class PredHead(nn.Module):
     def __init__(self, input_dim=2816, out_dim=8, hidden=512):
@@ -752,7 +922,8 @@ def _boot_ci(values, rng, iters):
     return float(np.percentile(means, 2.5)), float(np.percentile(means, 97.5))
 
 
-def collect_contrib_samples(args, dataloader, models, mm_cls, split_name, domain_names):
+def collect_contrib_samples(args, dataloader, models, mm_cls, split_name, domain_names,
+                            uni_heads=None):
     """Per-sample CE / correctness for 'both' and for each modality zeroed.
 
     models = (model_video, model_flow, model_audio); pass the EMA ones, i.e. the
@@ -762,9 +933,12 @@ def collect_contrib_samples(args, dataloader, models, mm_cls, split_name, domain
     model_video, model_flow, model_audio = models
     order = fusion_order_for(args)
     ce, correct, pred, signals = {None: []}, {None: []}, {None: []}, {None: {}}
+    uni_correct = {}
     for m in order:
         ce[m], correct[m], pred[m] = [], [], []
         signals[m] = {name: [] for name in SIGNALS}
+        if uni_heads and m in uni_heads:
+            uni_correct[m] = []
     signals[None] = {name: [] for name in SIGNALS}
     labels_all, dom_all = [], []
     for (clip, flow, spectrogram, labels, domain_labels) in dataloader:
@@ -778,12 +952,17 @@ def collect_contrib_samples(args, dataloader, models, mm_cls, split_name, domain
             emb = modality_embeddings(args, clip, flow, spectrogram,
                                       model_video, model_flow, model_audio)
             variants = fusion_ce_variants(args, emb, labels.cuda(), mm_cls)
+            # the "trained on this modality alone" heads, for the weak-vs-suppressed
+            # comparison against the fused head with the other modality zeroed
+            uni = unimodal_predictions(args, emb, uni_heads)
         for key, (ce_k, pred_k, sig_k) in variants.items():
             ce[key].append(ce_k)
             pred[key].append(pred_k)
             correct[key].append((pred_k == labels))
             for name in SIGNALS:
                 signals[key][name].append(sig_k[name])
+        for name, logits in uni.items():
+            uni_correct[name].append(logits.argmax(1).detach().cpu() == labels)
         labels_all.append(labels.clone())
         dom_all.append(domain_labels.clone())
     return {
@@ -795,6 +974,8 @@ def collect_contrib_samples(args, dataloader, models, mm_cls, split_name, domain
         'signals': {k: {name: torch.cat(v).numpy().astype(np.float64)
                         for name, v in d.items()} for k, d in signals.items()},
         'correct': {k: torch.cat(v).numpy().astype(bool) for k, v in correct.items()},
+        'uni_correct': {k: torch.cat(v).numpy().astype(bool)
+                        for k, v in uni_correct.items()},
         'labels': torch.cat(labels_all).numpy().astype(int),
         'domains': torch.cat(dom_all).numpy().astype(int),
     }
@@ -842,6 +1023,9 @@ def summarize_contrib(args, data, bootstrap, min_group):
             row[f'delta_{m}_lo'] = lo
             row[f'delta_{m}_hi'] = hi
             row[f'acc_no_{m}'] = float(hit[m][mask].mean())
+            all_hit = data.get('uni_correct', {}).get(m)
+            if all_hit is not None:
+                row[f'acc_uni_{m}'] = float(all_hit[mask].mean())
         rows.append(row)
     return rows
 
@@ -940,6 +1124,11 @@ def compare_splits(args, datasets, bootstrap, min_group):
                     'acc_both_ref': float(ref['correct'][None][mask_ref].mean()),
                     'acc_both_cmp': float(data['correct'][None][mask_cmp].mean()),
                 })
+                if data.get('uni_correct'):
+                    for m in ref['order']:
+                        hit = data['uni_correct'].get(m)
+                        if hit is not None:
+                            rows[-1][f'acc_uni_{m}_cmp'] = float(hit[mask_cmp].mean())
     return rows
 
 
@@ -981,7 +1170,7 @@ def dump_contrib_samples(path, datasets):
 
 def contribution_pass(args, splits, models, mm_cls, bootstrap=2000, min_group=10,
                       out_path=None, samples_path=None, compare_path=None,
-                      signals_path=None):
+                      signals_path=None, uni_heads=None):
     """Run the three conditions on every split, then summarise, dump and report.
 
     splits: list of (split_name, dataloader, domain_names) triples; the first is
@@ -992,7 +1181,8 @@ def contribution_pass(args, splits, models, mm_cls, bootstrap=2000, min_group=10
     datasets, rows = [], []
     for split_name, loader, domain_names in splits:
         data = collect_contrib_samples(args, loader, models, mm_cls,
-                                       split_name, domain_names)
+                                       split_name, domain_names,
+                                       uni_heads=uni_heads)
         datasets.append(data)
         rows.extend(summarize_contrib(args, data, bootstrap, min_group))
 
@@ -1027,6 +1217,36 @@ def contribution_pass(args, splits, models, mm_cls, bootstrap=2000, min_group=10
                   f'both wrong {c["neither"]:5d} ({100 * c["neither"] / n:5.1f}%)  '
                   f'union {c["union_right"]:5d} ({100 * c["union_right"] / n:5.1f}%)',
                   flush=True)
+
+    # ---- is the modality weak, or is fusion suppressing it? -----------------
+    # acc_no_<m> is the FUSED head with the other modality zeroed; acc_uni_<m> is a
+    # head trained on modality m alone. If the unimodal head is clearly better, the
+    # fusion is suppressing that modality and balancing has something to recover; if
+    # the two are about equal, the modality itself is weak.
+    if any('uni_correct' in d and d['uni_correct'] for d in datasets):
+        print('[contrib] weak modality or suppressed modality? fused head with one '
+              'modality zeroed vs a head trained on that modality alone', flush=True)
+        header = f'  {"split":18s} {"acc_fused":>9s}'
+        for m in order:
+            header += f' {("fused no_" + m):>11s} {("head " + m):>8s} {("gap"):>8s}'
+        print(header, flush=True)
+        for data in datasets:
+            uni = data.get('uni_correct') or {}
+            if not uni:
+                continue
+            line = (f'  {data["split"]:18s} '
+                    f'{data["correct"][None].mean():9.4f}')
+            for m in order:
+                fused_m = data['correct'][m].mean()      # condition m zeroed
+                if m in uni:
+                    line += (f' {fused_m:11.4f} {uni[m].mean():8.4f} '
+                             f'{uni[m].mean() - fused_m:+8.4f}')
+                else:
+                    line += f' {fused_m:11.4f} {"-":>8s} {"-":>8s}'
+            print(line, flush=True)
+        print('  a positive gap means the head trained on that modality alone beats the '
+              'fused head with the other modality removed -> fusion suppresses it',
+              flush=True)
 
     # ---- does the usefulness distribution actually move with the domain? ----
     compare = []
@@ -1102,13 +1322,14 @@ def contribution_pass(args, splits, models, mm_cls, bootstrap=2000, min_group=10
         cols = (['split', 'scope', 'group', 'n', 'ce_both', 'acc_both']
                 + [c for m in order for c in
                    (f'ce_no_{m}', f'delta_{m}', f'delta_{m}_lo', f'delta_{m}_hi',
-                    f'acc_no_{m}')])
+                    f'acc_no_{m}', f'acc_uni_{m}')])
         with open(out_path, 'w') as handle:
             handle.write(','.join(cols) + '\n')
             for row in rows:
                 handle.write(','.join(
                     str(row[c]) if c in ('split', 'scope', 'group', 'n')
-                    else f'{row[c]:.6f}' for c in cols) + '\n')
+                    else (f'{row[c]:.6f}' if c in row else '')
+                    for c in cols) + '\n')
         print(f'[contrib] wrote {out_path}', flush=True)
     if signals_path and sig_rows:
         cols = ['split', 'kind', 'target', 'n', 'n_error'] + list(SIGNALS)
@@ -1431,6 +1652,18 @@ if __name__ == '__main__':
     parser.add_argument('--contrib_min_group', type=int, default=10,
         help='skip (domain, class) cells with fewer samples than this')
 
+    # Training-time gradient conflict (the measurement a checkpoint cannot give you)
+    parser.add_argument('--log_grad_cos', action='store_true',
+        help='per step, log the head-level cosine between the classification gradient '
+             'and each adversarial gradient (cos_<m> for their sum, cos_{modal,local,'
+             'global}_<m> per adversary), the gradient norms, the domain discriminator '
+             'accuracy next to the majority-domain share (dom_majority, dom_excess_*), '
+             'and enc_grad_<m>: the fraction of encoder (layer4) tensors that receive '
+             'any gradient -- 0.0 because train_one_step detaches the backbone, which '
+             'is why this is a head-level measurement. A negative cosine is the '
+             'classification/adversarial conflict GMP describes. Costs one extra '
+             'backward per adversarial term plus one per modality')
+
     parser.add_argument("--seed", type=int, default=0)
 
     # Modality Settings
@@ -1621,6 +1854,28 @@ if __name__ == '__main__':
         for module in (sim_proj, sim_translators):
             if module is not None:
                 params = params + list(module.parameters())
+    # The encoders, per modality, for the --log_grad_cos measurement. Only the
+    # fine-tuned layer4 blocks take gradients, so those are the encoders here.
+    encoder_params = {}
+    if args.use_video:
+        encoder_params['v'] = (list(model_video.module.backbone.fast_path.layer4.parameters())
+                               + list(model_video.module.backbone.slow_path.layer4.parameters()))
+    if args.use_flow:
+        encoder_params['f'] = list(model_flow.module.backbone.layer4.parameters())
+    if args.use_audio:
+        encoder_params['a'] = list(model_audio.audnet.layer4.parameters())
+
+    # Everything else in each modality's own model: in this script that is the head
+    # that get_predict runs, because train_one_step detaches the backbone features.
+    # Measuring at both levels is what shows WHERE the conflict happens.
+    path_params = {}
+    if args.use_video:
+        path_params['v'] = list(model_video.module.backbone.parameters())
+    if args.use_flow:
+        path_params['f'] = list(model_flow.module.backbone.parameters())
+    if args.use_audio:
+        path_params['a'] = list(model_audio.audnet.parameters())
+
     if args.use_video:
         params = params + list(model_video.module.backbone.fast_path.layer4.parameters()) + list(model_video.module.backbone.slow_path.layer4.parameters()) + list(v_cls.parameters())
     if args.use_flow:
@@ -1707,6 +1962,15 @@ if __name__ == '__main__':
             model_audio_ema = None
         mm_cls_ema = copy.deepcopy(mm_cls) if args.use_ema else mm_cls
         mm_cls_ema.eval()
+        # Per-modality classifiers: their accuracy is the "trained on this modality
+        # alone" baseline the fused head has to be compared against.
+        uni_heads = {}
+        if args.use_video:
+            uni_heads['v'] = v_cls
+        if args.use_flow:
+            uni_heads['f'] = f_cls
+        if args.use_audio:
+            uni_heads['a'] = a_cls
         # iteration
         for epoch_i in range(1, args.nepochs+1):
             print("Epoch: %02d" % epoch_i, flush=True)
@@ -1719,6 +1983,7 @@ if __name__ == '__main__':
                 count = 0
                 total_loss = 0
                 acc_ema = 0
+                uni_acc = {}
                 print(f'{split}: {len(dataloaders[split])} batches', flush=True)
                 mm_cls.train(is_train)
                 modal_projectors.train(is_train)
@@ -1736,6 +2001,7 @@ if __name__ == '__main__':
                           dynamic_ncols=True, leave=False, mininterval=1.0) as pbar:
                     for step_index, (clip, flow, spectrogram, labels, domain_labels) in enumerate(dataloaders[split]):
                         batch_count = labels.size(0)
+                        uni = {}          # per-batch unimodal predictions (eval splits only)
                         if is_train:
                             progress = ((epoch_i - 1)
                                         + step_index / max(len(dataloaders[split]), 1)) / args.nepochs
@@ -1744,7 +2010,8 @@ if __name__ == '__main__':
                                 model_video, model_flow, model_audio, mm_cls,
                                 criterion, optim,
                                 sim_proj=sim_proj, sim_translators=sim_translators,
-                                progress=progress)
+                                progress=progress, encoder_params=encoder_params,
+                                path_params=path_params)
                             acc_stats.add(stats)
                             if args.use_ema:
                                 if args.use_video:
@@ -1755,13 +2022,17 @@ if __name__ == '__main__':
                                     update_ema(model_audio, model_audio_ema, args.ema_beta)
                                 update_ema(mm_cls, mm_cls_ema, args.ema_beta)
                         elif is_val:
-                            predict1, loss, predict1_ema, loss_ema = validate_one_step(clip, flow, spectrogram, labels, args, model_video, model_flow, model_audio, mm_cls, model_video_ema, model_flow_ema, model_audio_ema, mm_cls_ema, criterion)
+                            predict1, loss, predict1_ema, loss_ema, uni = validate_one_step(clip, flow, spectrogram, labels, args, model_video, model_flow, model_audio, mm_cls, model_video_ema, model_flow_ema, model_audio_ema, mm_cls_ema, criterion, uni_heads=uni_heads)
                             _, predict_ema = torch.max(predict1_ema.detach().cpu(), dim=1)
                             acc_ema += int((predict_ema == labels).sum().item())
                         else:
                             # --log_target_each_epoch: target-domain diagnostic pass with the
                             # EMA weights the final test will use; never used for selection
-                            predict1, loss = test_one_step(clip, flow, spectrogram, labels, args, model_video_ema, model_flow_ema, model_audio_ema, mm_cls_ema, criterion)
+                            predict1, loss, uni = test_one_step(clip, flow, spectrogram, labels, args, model_video_ema, model_flow_ema, model_audio_ema, mm_cls_ema, criterion, uni_heads=uni_heads)
+
+                        for name, logits in uni.items():
+                            hits = int((logits.argmax(1).detach().cpu() == labels).sum().item())
+                            uni_acc[name] = uni_acc.get(name, 0) + hits
 
                         total_loss += loss.item() * batch_count
                         _, predict = torch.max(predict1.detach().cpu(), dim=1)
@@ -1779,6 +2050,10 @@ if __name__ == '__main__':
                 split_loss = total_loss / float(count) if count else float('nan')
                 split_acc = acc / float(count) if count else float('nan')
                 epoch_metrics[split] = {'loss': split_loss, 'acc': split_acc}
+                split_uni = {name: hits / float(count) if count else float('nan')
+                             for name, hits in uni_acc.items()}
+                if split_uni:
+                    epoch_metrics[split]['uni'] = split_uni
                 if is_val:
                     split_acc_ema = acc_ema / float(count) if count else 0.0
                     epoch_metrics[split]['acc_ema'] = split_acc_ema
@@ -1796,6 +2071,15 @@ if __name__ == '__main__':
                             'ema_enabled': args.use_ema,
                         }
                         save['mm_cls_ema_state_dict'] = mm_cls_ema.state_dict()
+                        # The unimodal classifiers are not EMA'd, but their accuracy is
+                        # the "trained on this modality alone" baseline the fused head is
+                        # judged against, so they belong in the checkpoint.
+                        if args.use_video:
+                            save['v_cls_state_dict'] = v_cls.state_dict()
+                        if args.use_flow:
+                            save['f_cls_state_dict'] = f_cls.state_dict()
+                        if args.use_audio:
+                            save['a_cls_state_dict'] = a_cls.state_dict()
                         if args.use_video:
                             save['model_video_ema_state_dict'] = model_video_ema.state_dict()
                         if args.use_flow:
@@ -1821,10 +2105,34 @@ if __name__ == '__main__':
                                           + ','.join(k + '_std' for k in keys) + '\n')
                         stats_f.write(f'{epoch_i},' + ','.join(f'{v:.5f}' for v in mean + std) + '\n')
                         stats_f.flush()
+                        if args.log_grad_cos:
+                            table = dict(zip(keys, mean))
+                            parts = []
+                            for name in ('v', 'a', 'f'):
+                                if f'cos_{name}' not in table:
+                                    continue
+                                detail = ' '.join(
+                                    f'{term}={table[f"cos_{term}_{name}"]:+.2f}'
+                                    for term in ('modal', 'local', 'global')
+                                    if f'cos_{term}_{name}' in table
+                                    and table[f'gnorm_{term}_{name}'] > 0)
+                                parts.append(
+                                    f'cos_{name}={table[f"cos_{name}"]:+.3f}'
+                                    + (f'({detail})' if detail else '')
+                                    + f' enc={table[f"enc_grad_{name}"]:.2f}')
+                            if parts:
+                                print(f'[cos epoch {epoch_i:02d}] ' + ' | '.join(parts),
+                                      flush=True)
                 elif is_val:
                     f.write("{:5}, {}, {}, {}\n".format(split, split_loss, split_acc, split_acc_ema))
                 else:
                     f.write("tgt {}, {}, {}\n".format(split[len('tgt:'):], split_loss, split_acc))
+                if split_uni:
+                    # the per-modality classifiers' own accuracy: compare with the
+                    # fused acc for this split, and with acc_no_<m> in the contrib pass
+                    f.write("uni {}, {}\n".format(
+                        split, ', '.join(f'{name} {value:.4f}'
+                                         for name, value in sorted(split_uni.items()))))
                 f.flush()
 
             summary = []
@@ -1832,6 +2140,10 @@ if __name__ == '__main__':
                 text = f"{split} loss={metrics['loss']:.4f} acc={metrics['acc']:.4f}"
                 if 'acc_ema' in metrics:
                     text += f" acc_ema={metrics['acc_ema']:.4f}"
+                if 'uni' in metrics:
+                    text += ' uni[' + ' '.join(
+                        f'{name}={value:.3f}'
+                        for name, value in sorted(metrics['uni'].items())) + ']'
                 summary.append(text)
             print(f'[epoch {epoch_i:02d}] ' + ' | '.join(summary), flush=True)
             print('BestEpoch ', BestEpoch, '| BestValAcc ', BestValAcc, flush=True)
@@ -1860,10 +2172,14 @@ if __name__ == '__main__':
             acc = 0
             count = 0
             total_loss = 0
+            uni_acc = {}
             with tqdm(total=len(loader), desc=f'test {target_name}', dynamic_ncols=True,
                       leave=False, mininterval=1.0) as pbar:
                 for (clip, flow, spectrogram, labels, _) in loader:
-                    predict1, loss = test_one_step(clip, flow, spectrogram, labels, args, model_video_ema, model_flow_ema, model_audio_ema, mm_cls_ema, criterion)
+                    predict1, loss, uni = test_one_step(clip, flow, spectrogram, labels, args, model_video_ema, model_flow_ema, model_audio_ema, mm_cls_ema, criterion, uni_heads=uni_heads)
+                    for name, logits in uni.items():
+                        hits = int((logits.argmax(1).detach().cpu() == labels).sum().item())
+                        uni_acc[name] = uni_acc.get(name, 0) + hits
 
                     total_loss += loss.item() * labels.size(0)
                     _, predict = torch.max(predict1.detach().cpu(), dim=1)
@@ -1880,6 +2196,12 @@ if __name__ == '__main__':
             test_acc = acc / float(count) if count else float('nan')
             print(f'Test {target_name} loss={test_loss:.4f} acc={test_acc:.4f}', flush=True)
             f.write("test {}, {}, {}\n".format(target_name, test_loss, test_acc))
+            if uni_acc:
+                uni_line = ', '.join(f'{name} {hits / float(count):.4f}'
+                                     for name, hits in sorted(uni_acc.items()))
+                print(f'Test {target_name} unimodal heads (trained on that modality '
+                      f'alone): {uni_line}', flush=True)
+                f.write("uni_tgt {}, {}\n".format(target_name, uni_line))
             f.flush()
 
         # ---- post-hoc modality contribution on the same (best) checkpoint ----
@@ -1900,7 +2222,8 @@ if __name__ == '__main__':
                 bootstrap=args.contrib_bootstrap,
                 min_group=args.contrib_min_group,
                 out_path=contrib_path, samples_path=samples_path,
-                compare_path=compare_path, signals_path=signals_path)
+                compare_path=compare_path, signals_path=signals_path,
+                uni_heads=uni_heads)
             for data in datasets:
                 overall = next((r for r in rows if r['split'] == data['split']
                                 and r['scope'] == 'overall'), None)
@@ -1917,6 +2240,16 @@ if __name__ == '__main__':
                         data['split'], comp['a'], comp['b'], comp['n'],
                         comp['both_right'], comp['only_a'], comp['only_b'],
                         comp['neither']))
+                uni = data.get('uni_correct') or {}
+                if uni:
+                    parts = []
+                    for m in fusion_order_for(args):
+                        if m in uni:
+                            parts.append('fused_no_{} {:.5f}, head_{} {:.5f}'.format(
+                                m, data['correct'][m].mean(), m, uni[m].mean()))
+                    f.write('contrib_uni {}, fused_acc {:.5f}, {}\n'.format(
+                        data['split'], data['correct'][None].mean(),
+                        ', '.join(parts)))
                 for row in compare:
                     if row['scope'] != 'overall' or row['cmp_split'] != data['split']:
                         continue
