@@ -841,6 +841,34 @@ def prediction_signals(logits):
     }
 
 
+def expected_calibration_error(confidence, correct, bins=15):
+    """Binned ECE: sum_b (n_b/n) * |accuracy_b - mean confidence_b|.
+
+    Calibration catches what the CE comparison misses: a branch can leave the target
+    loss flat while making the fused prediction systematically over-confident, and
+    that is usually what source overfitting looks like first.
+    """
+    confidence = np.asarray(confidence, dtype=np.float64)
+    correct = np.asarray(correct, dtype=np.float64)
+    if confidence.size == 0:
+        return float('nan')
+    index = np.clip(np.minimum((confidence * bins).astype(int), bins - 1), 0, bins - 1)
+    total = confidence.size
+    ece = 0.0
+    for b in range(bins):
+        mask = index == b
+        if not mask.any():
+            continue
+        ece += (mask.sum() / total) * abs(correct[mask].mean()
+                                          - confidence[mask].mean())
+    return float(ece)
+
+
+def set_branch_trainable(params, trainable):
+    for p in params:
+        p.requires_grad = trainable
+
+
 def _auc(score, positive):
     """Rank AUC of `score` for ranking the `positive` samples highest, ties averaged.
 
@@ -1025,7 +1053,9 @@ def summarize_contrib(args, data, bootstrap, min_group):
             continue
         row = {'split': data['split'], 'scope': scope, 'group': group, 'n': n,
                'ce_both': float(ce[None][mask].mean()),
-               'acc_both': float(hit[None][mask].mean())}
+               'acc_both': float(hit[None][mask].mean()),
+               'ece_both': expected_calibration_error(
+                   data['signals'][None]['maxp'][mask], hit[None][mask])}
         for m in order:
             delta = ce[m][mask] - ce[None][mask]       # per-sample, paired
             lo, hi = _boot_ci(delta, rng, bootstrap)
@@ -1034,6 +1064,8 @@ def summarize_contrib(args, data, bootstrap, min_group):
             row[f'delta_{m}_lo'] = lo
             row[f'delta_{m}_hi'] = hi
             row[f'acc_no_{m}'] = float(hit[m][mask].mean())
+            row[f'ece_no_{m}'] = expected_calibration_error(
+                data['signals'][m]['maxp'][mask], hit[m][mask])
             all_hit = data.get('uni_correct', {}).get(m)
             if all_hit is not None:
                 row[f'acc_uni_{m}'] = float(all_hit[mask].mean())
@@ -1229,6 +1261,23 @@ def contribution_pass(args, splits, models, mm_cls, bootstrap=2000, min_group=10
                   f'union {c["union_right"]:5d} ({100 * c["union_right"] / n:5.1f}%)',
                   flush=True)
 
+    # ---- calibration: the piece the CE delta does not show -------------------
+    print('[contrib] calibration (ECE, 15 bins; lower is better) and audio CE '
+          'contribution', flush=True)
+    head = f'  {"split":18s} {"acc_fused":>9s} {"ece_fused":>9s}'
+    for m in order:
+        head += f' {("ece no_" + m):>10s} {("delta_" + m):>10s}'
+    print(head, flush=True)
+    for row in rows:
+        if row['scope'] != 'overall':
+            continue
+        line = (f'  {row["split"]:18s} {row["acc_both"]:9.4f} {row["ece_both"]:9.4f}')
+        for m in order:
+            line += f' {row[f"ece_no_{m}"]:10.4f} {row[f"delta_{m}"]:+10.4f}'
+        print(line, flush=True)
+    print('  delta_m = CE(m zeroed) - CE(both), so delta_a > 0 means removing audio '
+          'no longer helps: audio has stopped contributing', flush=True)
+
     # ---- is the modality weak, or is fusion suppressing it? -----------------
     # acc_no_<m> is the FUSED head with the other modality zeroed; acc_uni_<m> is a
     # head trained on modality m alone. If the unimodal head is clearly better, the
@@ -1330,10 +1379,10 @@ def contribution_pass(args, splits, models, mm_cls, bootstrap=2000, min_group=10
                     else f'{row[c]:.6f}' for c in cols) + '\n')
         print(f'[contrib] wrote {compare_path}', flush=True)
     if out_path:
-        cols = (['split', 'scope', 'group', 'n', 'ce_both', 'acc_both']
+        cols = (['split', 'scope', 'group', 'n', 'ce_both', 'acc_both', 'ece_both']
                 + [c for m in order for c in
                    (f'ce_no_{m}', f'delta_{m}', f'delta_{m}_lo', f'delta_{m}_hi',
-                    f'acc_no_{m}', f'acc_uni_{m}')])
+                    f'acc_no_{m}', f'ece_no_{m}', f'acc_uni_{m}')])
         with open(out_path, 'w') as handle:
             handle.write(','.join(cols) + '\n')
             for row in rows:
@@ -1645,6 +1694,19 @@ if __name__ == '__main__':
     parser.add_argument('--adv_weight', type=float, default=1.0,
         help='peak value of the DANN ramp (only with --dann_ramp)')
 
+    # Branch freezing: test whether a modality's own branch overfits the source
+    parser.add_argument('--freeze_branch', default='none',
+        choices=['none', 'audio', 'video', 'flow'],
+        help='stop training that modality\'s branch (its backbone head and its '
+             'unimodal classifier) while the rest of the model keeps training. The '
+             'frozen branch still feeds the fusion; it just stops adapting. Use this '
+             'to test whether the branch overfits the source and drags the target '
+             'down, rather than the fusion failing to use it')
+    parser.add_argument('--freeze_branch_after', type=int, default=0,
+        help='epoch after which the branch freezes (0 = freeze from the start); '
+             'e.g. 5 trains it for epochs 1-5 and freezes it from epoch 6, which is '
+             'the early-stopping variant of the same test')
+
     # Post-hoc modality-contribution analysis on the best checkpoint
     parser.add_argument('--contrib_analysis', action='store_true',
         help='after the final test, measure each modality\'s contribution to the '
@@ -1721,6 +1783,14 @@ if __name__ == '__main__':
                   '(dropping the only modality would zero the fusion)', flush=True)
     if args.weight_temperature <= 0:
         parser.error('--weight_temperature must be positive.')
+    if args.freeze_branch != 'none':
+        enabled = {'video': args.use_video, 'audio': args.use_audio,
+                   'flow': args.use_flow}[args.freeze_branch]
+        if not enabled:
+            parser.error(f'--freeze_branch {args.freeze_branch} but that modality '
+                         f'is not enabled')
+    if args.freeze_branch_after < 0:
+        parser.error('--freeze_branch_after must be >= 0')
     if args.adv_target != 'fused' and not args.use_simmmdg:
         parser.error('--adv_target other than fused needs --use_simmmdg '
                      '(the halves only exist when the features are split)')
@@ -1902,6 +1972,37 @@ if __name__ == '__main__':
     if args.use_audio:
         path_params['a'] = list(model_audio.audnet.parameters())
 
+    # A whole branch: the modality's backbone parameters plus its unimodal classifier.
+    # --freeze_branch switches these off, leaving the fusion and the other branch to
+    # keep training on a fixed version of this modality.
+    branch_params = {}
+    branch_modules = {}
+    if args.use_video:
+        branch_params['video'] = (list(model_video.module.backbone.parameters())
+                                  + list(v_cls.parameters()))
+        branch_modules['video'] = (model_video, v_cls)
+    if args.use_flow:
+        branch_params['flow'] = (list(model_flow.module.backbone.parameters())
+                                 + list(f_cls.parameters()))
+        branch_modules['flow'] = (model_flow, f_cls)
+    if args.use_audio:
+        branch_params['audio'] = (list(model_audio.audnet.parameters())
+                                  + list(a_cls.parameters()))
+        branch_modules['audio'] = (model_audio, a_cls)
+
+    def freeze_branch(name):
+        """Freeze a branch: no gradient, and eval mode.
+
+        Eval mode is part of freezing, not a detail: PredHead contains Dropout(0.5),
+        so a head with frozen weights left in train() would still give different
+        predictions on every batch, and the frozen branch would look like it was
+        still adapting. Freezing makes the function it computes constant.
+        """
+        set_branch_trainable(branch_params[name], False)
+        for module in branch_modules[name]:
+            if module is not None:
+                module.eval()
+
     if args.use_video:
         params = params + list(model_video.module.backbone.fast_path.layer4.parameters()) + list(model_video.module.backbone.slow_path.layer4.parameters()) + list(v_cls.parameters())
     if args.use_flow:
@@ -1911,6 +2012,12 @@ if __name__ == '__main__':
 
     optim = torch.optim.Adam(params, lr=args.lr, weight_decay=1e-4)
     ema_state = f'on (beta {args.ema_beta})' if args.use_ema else 'off'
+    # --freeze_branch with --freeze_branch_after 0: frozen for the whole run
+    if args.freeze_branch != 'none' and args.freeze_branch_after == 0:
+        freeze_branch(args.freeze_branch)
+        print(f'[setup] --freeze_branch {args.freeze_branch}: that branch is frozen for '
+              f'the whole run; it still feeds the fusion, it just never adapts',
+              flush=True)
     print(f'[setup] optimising {sum(p.numel() for p in params)} parameters '
           f'in {len(params)} tensors; modalities={args.num_modals}, '
           f'domains={args.num_domains}, ema={ema_state}, '
@@ -2013,6 +2120,17 @@ if __name__ == '__main__':
             uni_heads['a'] = a_cls_ema
         # iteration
         for epoch_i in range(1, args.nepochs+1):
+            if (args.freeze_branch != 'none' and args.freeze_branch_after > 0
+                    and epoch_i == args.freeze_branch_after + 1):
+                # early-stop variant: the branch trained for epochs 1..N, now fixed
+                set_branch_trainable(branch_params[args.freeze_branch], False)
+                freeze_branch(args.freeze_branch)
+                print(f'[setup] --freeze_branch_after {args.freeze_branch_after}: '
+                      f'freezing the {args.freeze_branch} branch from epoch {epoch_i}',
+                      flush=True)
+                f.write('freeze {}, epoch {}, after {}\n'.format(
+                    args.freeze_branch, epoch_i, args.freeze_branch_after))
+                f.flush()
             print("Epoch: %02d" % epoch_i, flush=True)
             acc_stats = StatAcc()
             epoch_metrics = {}
@@ -2038,6 +2156,14 @@ if __name__ == '__main__':
                     model_flow.train(is_train)
                 if args.use_audio:
                     model_audio.train(is_train)
+                # A frozen branch stays in eval mode even during the training split,
+                # otherwise its Dropout would make it look like it was still adapting.
+                if args.freeze_branch != 'none' and (
+                        args.freeze_branch_after == 0
+                        or epoch_i > args.freeze_branch_after):
+                    for module in branch_modules[args.freeze_branch]:
+                        if module is not None:
+                            module.eval()
                 with tqdm(total=len(dataloaders[split]), desc=f'e{epoch_i} {split}',
                           dynamic_ncols=True, leave=False, mininterval=1.0) as pbar:
                     for step_index, (clip, flow, spectrogram, labels, domain_labels) in enumerate(dataloaders[split]):
