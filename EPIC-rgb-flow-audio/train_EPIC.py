@@ -262,6 +262,7 @@ def train_one_step(clip, flow, spectrogram, labels, domain_labels, args,
 
     embeddings = {}
     unimodal_losses = {}
+    unimodal_logits = {}
     if args.use_video:
         if args.use_dsu:
             v_feat = model_video.module.backbone.dsu(v_feat)
@@ -272,6 +273,7 @@ def train_one_step(clip, flow, spectrogram, labels, domain_labels, args,
         v_pred = v_cls(v_emd)
         embeddings['v'] = v_emd
         unimodal_losses['v'] = criterion(v_pred, labels)
+        unimodal_logits['v'] = v_pred
 
     if args.use_flow:
         if args.use_dsu:
@@ -283,6 +285,7 @@ def train_one_step(clip, flow, spectrogram, labels, domain_labels, args,
         f_pred = f_cls(f_emd)
         embeddings['f'] = f_emd
         unimodal_losses['f'] = criterion(f_pred, labels)
+        unimodal_logits['f'] = f_pred
 
     if args.use_audio:
         if args.use_dsu:
@@ -294,6 +297,7 @@ def train_one_step(clip, flow, spectrogram, labels, domain_labels, args,
         a_pred = a_cls(a_emd)
         embeddings['a'] = a_emd
         unimodal_losses['a'] = criterion(a_pred, labels)
+        unimodal_logits['a'] = a_pred
 
     modality_order = [m for m in ('v', 'a', 'f') if m in embeddings]
     fusion_order = modality_order
@@ -434,6 +438,10 @@ def train_one_step(clip, flow, spectrogram, labels, domain_labels, args,
         stats['L_modal_adv'] = modal_adv_loss.detach()
     for i, name in enumerate(modality_order):
         stats[f'Lcls_{name}'] = unimodal_losses[name].detach()
+        # training accuracy of the head itself: with Lcls_<m> it gives the overfitting
+        # trace (train accuracy rising while the held-out loss in uni_loss_<m> rises)
+        stats[f'tracc_{name}'] = (unimodal_logits[name].argmax(1)
+                                  == labels).float().mean().detach()
         if args.use_modal_adv:
             stats[f'modacc_{name}'] = modal_acc[i]
         if args.num_domains > 1:
@@ -531,11 +539,12 @@ def validate_one_step(clip, flow, spectrogram, labels, args, model_video, model_
         predict = mm_cls(feat)
         loss = criterion(predict, labels)
         uni = unimodal_predictions(args, embeddings, uni_heads)
+        uni_loss = {name: criterion(logits, labels) for name, logits in uni.items()}
 
     if not args.use_ema:
         # --no_ema: there is no second set of weights, so the EMA prediction is the
         # student prediction. Returning it keeps the caller (and the log columns) unchanged.
-        return predict, loss, predict, loss, uni
+        return predict, loss, predict, loss, uni, uni_loss
 
     with torch.no_grad():
         if args.use_video:
@@ -570,8 +579,9 @@ def validate_one_step(clip, flow, spectrogram, labels, args, model_video, model_
         # evaluate the unimodal heads on the same features the fused EMA head sees,
         # so acc_uni_<m> is comparable with acc_ema
         uni = unimodal_predictions(args, embeddings, uni_heads)
+        uni_loss = {name: criterion(logits, labels) for name, logits in uni.items()}
 
-    return predict, loss, predict_ema, loss_ema, uni
+    return predict, loss, predict_ema, loss_ema, uni, uni_loss
 
 def test_one_step(clip, flow, spectrogram, labels, args, model_video_ema, model_flow_ema, model_audio_ema, mm_cls_ema, criterion, uni_heads=None):
     labels = labels.cuda()
@@ -613,8 +623,9 @@ def test_one_step(clip, flow, spectrogram, labels, args, model_video_ema, model_
         predict_ema = mm_cls_ema(feat)
         loss_ema = criterion(predict_ema, labels)
         uni = unimodal_predictions(args, embeddings, uni_heads)
+        uni_loss = {name: criterion(logits, labels) for name, logits in uni.items()}
 
-    return predict_ema, loss_ema, uni
+    return predict_ema, loss_ema, uni, uni_loss
 
 class PredHead(nn.Module):
     def __init__(self, input_dim=2816, out_dim=8, hidden=512):
@@ -1691,8 +1702,23 @@ if __name__ == '__main__':
     args.num_domains = len(args.source_domain)
     args.use_ema = not args.no_ema
     args.use_modal_adv = not args.no_modal_adv
-    if args.num_modals < 2:
-        parser.error('At least two modalities must be enabled.')
+    if args.num_modals < 1:
+        parser.error('At least one modality must be enabled.')
+    if args.num_modals == 1:
+        # A single-modality run is the control that says what a modality can reach
+        # WITHOUT the other one (e.g. audio alone vs the joint run), so it is allowed.
+        # Two things are degenerate with one modality and are switched off here:
+        #   * the modality adversary: it is trained to tell modalities apart, and with
+        #     one modality there is nothing to tell, so its CE is identically 0
+        #   * modality dropout: dropping the only modality leaves an all-zero fusion
+        if args.use_modal_adv:
+            args.use_modal_adv = False
+            print('[setup] single modality: the modality adversary is disabled '
+                  '(one class, nothing to discriminate)', flush=True)
+        if args.modality_dropout > 0:
+            args.modality_dropout = 0.0
+            print('[setup] single modality: --modality_dropout forced to 0 '
+                  '(dropping the only modality would zero the fusion)', flush=True)
     if args.weight_temperature <= 0:
         parser.error('--weight_temperature must be positive.')
     if args.adv_target != 'fused' and not args.use_simmmdg:
@@ -1962,15 +1988,29 @@ if __name__ == '__main__':
             model_audio_ema = None
         mm_cls_ema = copy.deepcopy(mm_cls) if args.use_ema else mm_cls
         mm_cls_ema.eval()
+        # The unimodal classifiers get EMA copies too. Without them they would be
+        # student weights evaluated on EMA embeddings, which is not the distribution
+        # they were trained on; with them, every evaluation path (fused and unimodal)
+        # runs EMA weights on EMA features, so acc_uni_<m> is directly comparable to
+        # acc_ema and to the fused acc_no_<m> in the contrib pass.
+        v_cls_ema = (copy.deepcopy(v_cls) if args.use_ema and args.use_video else v_cls) \
+            if args.use_video else None
+        f_cls_ema = (copy.deepcopy(f_cls) if args.use_ema and args.use_flow else f_cls) \
+            if args.use_flow else None
+        a_cls_ema = (copy.deepcopy(a_cls) if args.use_ema and args.use_audio else a_cls) \
+            if args.use_audio else None
+        for _head in (v_cls_ema, f_cls_ema, a_cls_ema):
+            if _head is not None:
+                _head.eval()
         # Per-modality classifiers: their accuracy is the "trained on this modality
         # alone" baseline the fused head has to be compared against.
         uni_heads = {}
         if args.use_video:
-            uni_heads['v'] = v_cls
+            uni_heads['v'] = v_cls_ema
         if args.use_flow:
-            uni_heads['f'] = f_cls
+            uni_heads['f'] = f_cls_ema
         if args.use_audio:
-            uni_heads['a'] = a_cls
+            uni_heads['a'] = a_cls_ema
         # iteration
         for epoch_i in range(1, args.nepochs+1):
             print("Epoch: %02d" % epoch_i, flush=True)
@@ -1984,6 +2024,7 @@ if __name__ == '__main__':
                 total_loss = 0
                 acc_ema = 0
                 uni_acc = {}
+                uni_loss_sum = {}
                 print(f'{split}: {len(dataloaders[split])} batches', flush=True)
                 mm_cls.train(is_train)
                 modal_projectors.train(is_train)
@@ -2002,6 +2043,7 @@ if __name__ == '__main__':
                     for step_index, (clip, flow, spectrogram, labels, domain_labels) in enumerate(dataloaders[split]):
                         batch_count = labels.size(0)
                         uni = {}          # per-batch unimodal predictions (eval splits only)
+                        uni_loss = {}
                         if is_train:
                             progress = ((epoch_i - 1)
                                         + step_index / max(len(dataloaders[split]), 1)) / args.nepochs
@@ -2021,18 +2063,27 @@ if __name__ == '__main__':
                                 if args.use_audio:
                                     update_ema(model_audio, model_audio_ema, args.ema_beta)
                                 update_ema(mm_cls, mm_cls_ema, args.ema_beta)
+                                if v_cls_ema is not None and v_cls_ema is not v_cls:
+                                    update_ema(v_cls, v_cls_ema, args.ema_beta)
+                                if f_cls_ema is not None and f_cls_ema is not f_cls:
+                                    update_ema(f_cls, f_cls_ema, args.ema_beta)
+                                if a_cls_ema is not None and a_cls_ema is not a_cls:
+                                    update_ema(a_cls, a_cls_ema, args.ema_beta)
                         elif is_val:
-                            predict1, loss, predict1_ema, loss_ema, uni = validate_one_step(clip, flow, spectrogram, labels, args, model_video, model_flow, model_audio, mm_cls, model_video_ema, model_flow_ema, model_audio_ema, mm_cls_ema, criterion, uni_heads=uni_heads)
+                            predict1, loss, predict1_ema, loss_ema, uni, uni_loss = validate_one_step(clip, flow, spectrogram, labels, args, model_video, model_flow, model_audio, mm_cls, model_video_ema, model_flow_ema, model_audio_ema, mm_cls_ema, criterion, uni_heads=uni_heads)
                             _, predict_ema = torch.max(predict1_ema.detach().cpu(), dim=1)
                             acc_ema += int((predict_ema == labels).sum().item())
                         else:
                             # --log_target_each_epoch: target-domain diagnostic pass with the
                             # EMA weights the final test will use; never used for selection
-                            predict1, loss, uni = test_one_step(clip, flow, spectrogram, labels, args, model_video_ema, model_flow_ema, model_audio_ema, mm_cls_ema, criterion, uni_heads=uni_heads)
+                            predict1, loss, uni, uni_loss = test_one_step(clip, flow, spectrogram, labels, args, model_video_ema, model_flow_ema, model_audio_ema, mm_cls_ema, criterion, uni_heads=uni_heads)
 
                         for name, logits in uni.items():
                             hits = int((logits.argmax(1).detach().cpu() == labels).sum().item())
                             uni_acc[name] = uni_acc.get(name, 0) + hits
+                        for name, value in uni_loss.items():
+                            uni_loss_sum[name] = (uni_loss_sum.get(name, 0.0)
+                                                  + value.item() * labels.size(0))
 
                         total_loss += loss.item() * batch_count
                         _, predict = torch.max(predict1.detach().cpu(), dim=1)
@@ -2054,6 +2105,10 @@ if __name__ == '__main__':
                              for name, hits in uni_acc.items()}
                 if split_uni:
                     epoch_metrics[split]['uni'] = split_uni
+                split_uni_loss = {name: total / float(count) if count else float('nan')
+                                  for name, total in uni_loss_sum.items()}
+                if split_uni_loss:
+                    epoch_metrics[split]['uni_loss'] = split_uni_loss
                 if is_val:
                     split_acc_ema = acc_ema / float(count) if count else 0.0
                     epoch_metrics[split]['acc_ema'] = split_acc_ema
@@ -2071,15 +2126,19 @@ if __name__ == '__main__':
                             'ema_enabled': args.use_ema,
                         }
                         save['mm_cls_ema_state_dict'] = mm_cls_ema.state_dict()
-                        # The unimodal classifiers are not EMA'd, but their accuracy is
-                        # the "trained on this modality alone" baseline the fused head is
-                        # judged against, so they belong in the checkpoint.
+                        # The unimodal classifiers are not part of the fused pipeline,
+                        # but their accuracy is the "trained on this modality alone"
+                        # baseline the fused head is judged against, so both the student
+                        # and the EMA copy belong in the checkpoint.
                         if args.use_video:
                             save['v_cls_state_dict'] = v_cls.state_dict()
+                            save['v_cls_ema_state_dict'] = v_cls_ema.state_dict()
                         if args.use_flow:
                             save['f_cls_state_dict'] = f_cls.state_dict()
+                            save['f_cls_ema_state_dict'] = f_cls_ema.state_dict()
                         if args.use_audio:
                             save['a_cls_state_dict'] = a_cls.state_dict()
+                            save['a_cls_ema_state_dict'] = a_cls_ema.state_dict()
                         if args.use_video:
                             save['model_video_ema_state_dict'] = model_video_ema.state_dict()
                         if args.use_flow:
@@ -2133,6 +2192,12 @@ if __name__ == '__main__':
                     f.write("uni {}, {}\n".format(
                         split, ', '.join(f'{name} {value:.4f}'
                                          for name, value in sorted(split_uni.items()))))
+                if split_uni_loss:
+                    # held-out CE of those heads: rising across epochs while tracc_<m>
+                    # (in the stats csv) keeps rising is the overfitting signature
+                    f.write("uni_loss {}, {}\n".format(
+                        split, ', '.join(f'{name} {value:.4f}'
+                                         for name, value in sorted(split_uni_loss.items()))))
                 f.flush()
 
             summary = []
@@ -2144,6 +2209,10 @@ if __name__ == '__main__':
                     text += ' uni[' + ' '.join(
                         f'{name}={value:.3f}'
                         for name, value in sorted(metrics['uni'].items())) + ']'
+                if 'uni_loss' in metrics:
+                    text += ' uniL[' + ' '.join(
+                        f'{name}={value:.3f}'
+                        for name, value in sorted(metrics['uni_loss'].items())) + ']'
                 summary.append(text)
             print(f'[epoch {epoch_i:02d}] ' + ' | '.join(summary), flush=True)
             print('BestEpoch ', BestEpoch, '| BestValAcc ', BestValAcc, flush=True)
@@ -2160,6 +2229,13 @@ if __name__ == '__main__':
             model_flow_ema.load_state_dict(ckt['model_flow_ema_state_dict'])
         if args.use_audio:
             model_audio_ema.load_state_dict(ckt['model_audio_ema_state_dict'])
+        # The unimodal heads are evaluated on EMA features, so restore their EMA copies.
+        # Student copies stay as they are: they are only used for training.
+        for key, head in ((('v_cls_ema_state_dict'), v_cls_ema),
+                          (('f_cls_ema_state_dict'), f_cls_ema),
+                          (('a_cls_ema_state_dict'), a_cls_ema)):
+            if head is not None and key in ckt:
+                head.load_state_dict(ckt[key])
 
         # test
         print('test', flush=True)
@@ -2173,13 +2249,17 @@ if __name__ == '__main__':
             count = 0
             total_loss = 0
             uni_acc = {}
+            uni_loss_sum = {}
             with tqdm(total=len(loader), desc=f'test {target_name}', dynamic_ncols=True,
                       leave=False, mininterval=1.0) as pbar:
                 for (clip, flow, spectrogram, labels, _) in loader:
-                    predict1, loss, uni = test_one_step(clip, flow, spectrogram, labels, args, model_video_ema, model_flow_ema, model_audio_ema, mm_cls_ema, criterion, uni_heads=uni_heads)
+                    predict1, loss, uni, uni_loss = test_one_step(clip, flow, spectrogram, labels, args, model_video_ema, model_flow_ema, model_audio_ema, mm_cls_ema, criterion, uni_heads=uni_heads)
                     for name, logits in uni.items():
                         hits = int((logits.argmax(1).detach().cpu() == labels).sum().item())
                         uni_acc[name] = uni_acc.get(name, 0) + hits
+                    for name, value in uni_loss.items():
+                        uni_loss_sum[name] = (uni_loss_sum.get(name, 0.0)
+                                              + value.item() * labels.size(0))
 
                     total_loss += loss.item() * labels.size(0)
                     _, predict = torch.max(predict1.detach().cpu(), dim=1)
@@ -2202,6 +2282,12 @@ if __name__ == '__main__':
                 print(f'Test {target_name} unimodal heads (trained on that modality '
                       f'alone): {uni_line}', flush=True)
                 f.write("uni_tgt {}, {}\n".format(target_name, uni_line))
+            if uni_loss_sum:
+                loss_line = ', '.join(f'{name} {total / float(count):.4f}'
+                                      for name, total in sorted(uni_loss_sum.items()))
+                f.write("uni_loss_tgt {}, {}\n".format(target_name, loss_line))
+                print(f'Test {target_name} unimodal heads held-out CE: {loss_line}',
+                      flush=True)
             f.flush()
 
         # ---- post-hoc modality contribution on the same (best) checkpoint ----
