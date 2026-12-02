@@ -1056,6 +1056,21 @@ def summarize_contrib(args, data, bootstrap, min_group):
                'acc_both': float(hit[None][mask].mean()),
                'ece_both': expected_calibration_error(
                    data['signals'][None]['maxp'][mask], hit[None][mask])}
+        # A calibration claim ("D3 ECE improves") needs an interval: ECE is a
+        # biased, noisy functional of the sample, so a bare point estimate across two
+        # runs cannot separate the effect from seed noise. Bootstrapped on the overall
+        # row only -- per-class cells are too small for a stable interval.
+        row['ece_both_lo'] = row['ece_both']
+        row['ece_both_hi'] = row['ece_both']
+        if scope == 'overall' and bootstrap > 0:
+            conf_both = data['signals'][None]['maxp'][mask]
+            hit_both = hit[None][mask]
+            samples = np.empty(bootstrap)
+            for b in range(bootstrap):
+                idx = rng.integers(0, n, size=n)
+                samples[b] = expected_calibration_error(conf_both[idx], hit_both[idx])
+            row['ece_both_lo'] = float(np.percentile(samples, 2.5))
+            row['ece_both_hi'] = float(np.percentile(samples, 97.5))
         for m in order:
             delta = ce[m][mask] - ce[None][mask]       # per-sample, paired
             lo, hi = _boot_ci(delta, rng, bootstrap)
@@ -1264,14 +1279,16 @@ def contribution_pass(args, splits, models, mm_cls, bootstrap=2000, min_group=10
     # ---- calibration: the piece the CE delta does not show -------------------
     print('[contrib] calibration (ECE, 15 bins; lower is better) and audio CE '
           'contribution', flush=True)
-    head = f'  {"split":18s} {"acc_fused":>9s} {"ece_fused":>9s}'
+    head = f'  {"split":18s} {"acc_fused":>9s} {"ece_fused [95% CI]":>26s}'
     for m in order:
         head += f' {("ece no_" + m):>10s} {("delta_" + m):>10s}'
     print(head, flush=True)
     for row in rows:
         if row['scope'] != 'overall':
             continue
-        line = (f'  {row["split"]:18s} {row["acc_both"]:9.4f} {row["ece_both"]:9.4f}')
+        line = (f'  {row["split"]:18s} {row["acc_both"]:9.4f} '
+                f'{row["ece_both"]:9.4f} '
+                f'[{row["ece_both_lo"]:+.4f},{row["ece_both_hi"]:+.4f}]'.rjust(17))
         for m in order:
             line += f' {row[f"ece_no_{m}"]:10.4f} {row[f"delta_{m}"]:+10.4f}'
         print(line, flush=True)
@@ -1379,7 +1396,8 @@ def contribution_pass(args, splits, models, mm_cls, bootstrap=2000, min_group=10
                     else f'{row[c]:.6f}' for c in cols) + '\n')
         print(f'[contrib] wrote {compare_path}', flush=True)
     if out_path:
-        cols = (['split', 'scope', 'group', 'n', 'ce_both', 'acc_both', 'ece_both']
+        cols = (['split', 'scope', 'group', 'n', 'ce_both', 'acc_both', 'ece_both',
+                 'ece_both_lo', 'ece_both_hi']
                 + [c for m in order for c in
                    (f'ce_no_{m}', f'delta_{m}', f'delta_{m}_lo', f'delta_{m}_hi',
                     f'acc_no_{m}', f'ece_no_{m}', f'acc_uni_{m}')])
@@ -2072,6 +2090,10 @@ if __name__ == '__main__':
     with open(log_path, "w") as f, open(stats_path, "w") as stats_f:
         f.write(f"# git_commit {git_commit_hash()}\n")
         f.write(f"# args {vars(args)}\n")
+        if args.freeze_branch != 'none' and args.freeze_branch_after == 0:
+            # the from-start freeze happens in setup, before this file is open; record
+            # it here so every frozen cell can be found by the same grep
+            f.write('freeze {}, epoch 1, after 0\n'.format(args.freeze_branch))
         f.flush()
 
         # ema model
